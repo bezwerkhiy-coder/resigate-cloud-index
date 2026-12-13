@@ -35,15 +35,20 @@ jobs:
           retention-days: 2
 
       - name: Publish index_v1.json.gz to orphan branch index-data (raw + jsDelivr CDN)
-        if: ${{ secrets.RESIGATE_INDEX_PRIVKEY != '' }}
+        env:
+          HAS_PRIVKEY: ${{ secrets.RESIGATE_INDEX_PRIVKEY != '' }}
         run: |
+          if [ "$HAS_PRIVKEY" != "true" ]; then
+            echo "RESIGATE_INDEX_PRIVKEY not set; skipping publish"
+            exit 0
+          fi
           git config user.name "resigate-index-bot"
           git config user.email "bot@users.noreply.github.com"
           TMPDIR=$(mktemp -d)
           cp dist/index_v1.json.gz "$TMPDIR/index_v1.json.gz"
-          git checkout --orphan index-data
+          git checkout --orphan index-data-pub
           git rm -rf . >/dev/null 2>&1 || true
           cp "$TMPDIR/index_v1.json.gz" ./index_v1.json.gz
           git add index_v1.json.gz
           git commit -m "chore(index): update signed index_v1.json.gz [skip ci]"
-          git push --force origin index-data
+          git push --force origin HEAD:refs/heads/index-data

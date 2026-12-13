@@ -29,6 +29,12 @@ const (
 	DefaultIndexPublicKeyHex = "3fd88f7b7446acf12d1ec8b37109a68159a82a23195dc9f2d2b3a7963fa9ab4f"
 )
 
+// DefaultIndexURLs lists the signed cloud index mirrors updated every 30 minutes via GitHub Actions.
+var DefaultIndexURLs = []string{
+	"https://cdn.jsdelivr.net/gh/bezwerkhiy-coder/resigate-cloud-index@index-data/index_v1.json.gz",
+	"https://raw.githubusercontent.com/bezwerkhiy-coder/resigate-cloud-index/index-data/index_v1.json.gz",
+}
+
 // DefaultRUBypassPackages lists verified Russian banking, payment, telecom, state, and media Android packages.
 var DefaultRUBypassPackages = []string{
 	// Banks & Payments
@@ -431,6 +437,11 @@ func LoadSignedIndex(ctx context.Context, opts FilterOptions, cachePath string) 
 	}
 	nowUnix := time.Now().Unix()
 
+	indexURLs := opts.IndexURLs
+	if len(indexURLs) == 0 {
+		indexURLs = DefaultIndexURLs
+	}
+
 	// 1. Explicit local index file (e.g. CLI generator output or offline bundle)
 	if p := strings.TrimSpace(opts.IndexPath); p != "" {
 		if raw, err := os.ReadFile(p); err == nil {
@@ -447,12 +458,12 @@ func LoadSignedIndex(ctx context.Context, opts FilterOptions, cachePath string) 
 		if raw, err := os.ReadFile(cachePath); err == nil {
 			if idx, verr := VerifyAndDecodeIndex(raw, pubKeys, nowUnix); verr == nil {
 				UpdateRUBypassFromIndex(idx)
-				// Refresh from HTTPS asynchronously if age > 20m and IndexURLs are set, else return immediately!
-				if len(opts.IndexURLs) == 0 || nowUnix-idx.GeneratedAtUnix < 20*60 {
+				// Refresh from HTTPS if age > 20m, otherwise return immediately (<2ms)!
+				if len(indexURLs) == 0 || nowUnix-idx.GeneratedAtUnix < 20*60 {
 					return idx, "cached_index", nil
 				}
 				// Even if stale (>20m), try quick network fetch below and keep cached idx as fallback
-				if netIdx, netSrc, _ := fetchSignedIndexHTTP(ctx, opts.IndexURLs, pubKeys, nowUnix, cachePath); netIdx != nil {
+				if netIdx, netSrc, _ := fetchSignedIndexHTTP(ctx, indexURLs, pubKeys, nowUnix, cachePath); netIdx != nil {
 					return netIdx, netSrc, nil
 				}
 				return idx, "cached_index", nil
@@ -460,9 +471,9 @@ func LoadSignedIndex(ctx context.Context, opts FilterOptions, cachePath string) 
 		}
 	}
 
-	// 3. Configured HTTPS mirrors
-	if len(opts.IndexURLs) > 0 {
-		if netIdx, netSrc, err := fetchSignedIndexHTTP(ctx, opts.IndexURLs, pubKeys, nowUnix, cachePath); netIdx != nil {
+	// 3. Configured or default HTTPS mirrors
+	if len(indexURLs) > 0 {
+		if netIdx, netSrc, err := fetchSignedIndexHTTP(ctx, indexURLs, pubKeys, nowUnix, cachePath); netIdx != nil {
 			return netIdx, netSrc, nil
 		} else if err != nil {
 			return nil, "", err
