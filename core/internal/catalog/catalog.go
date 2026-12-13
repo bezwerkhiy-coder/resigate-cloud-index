@@ -117,9 +117,10 @@ type FilterOptions struct {
 	ExcludedCountries  []string `json:"excludedCountries"`
 	ExcludeTsukuba     bool     `json:"excludeTsukuba"`
 	IncludeUDP         bool     `json:"includeUdp"`
-	CustomOVPNProfiles []string           `json:"customOvpnProfiles"`
-	CustomProxyURIs    []string           `json:"customProxyUris,omitempty"`
-	UserSubscriptions  []UserSubscription `json:"userSubscriptions,omitempty"`
+	CustomOVPNProfiles   []string           `json:"customOvpnProfiles"`
+	CustomProxyURIs      []string           `json:"customProxyUris,omitempty"`
+	CustomWireGuardConfs []string           `json:"customWireGuardConfs,omitempty"`
+	UserSubscriptions    []UserSubscription `json:"userSubscriptions,omitempty"`
 	IndexURLs          []string           `json:"indexUrls,omitempty"`
 	IndexPath          string   `json:"indexPath,omitempty"`
 	IndexPublicKeyHex  string   `json:"indexPublicKeyHex,omitempty"`

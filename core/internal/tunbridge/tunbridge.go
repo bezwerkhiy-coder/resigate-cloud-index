@@ -567,17 +567,39 @@ func (b *Bridge) injectIPv4ToStack(raw []byte) {
 
 func (b *Bridge) pruneNATLoop() {
 	defer b.wg.Done()
-	t := time.NewTicker(5 * time.Second)
+	t := time.NewTicker(2 * time.Second)
 	defer t.Stop()
 	for {
 		select {
 		case <-b.ctx.Done():
 			return
 		case <-t.C:
+			now := time.Now()
 			if b.l3nat != nil {
 				b.l3nat.PruneExpired()
+				stalled := b.l3nat.PopStalledFlows(now, 4*time.Second, 6*time.Second)
+				if len(stalled) > 0 {
+					notifiedSlots := make(map[int]struct{}, len(stalled))
+					for i := range stalled {
+						e := &stalled[i]
+						if rst := e.ResetPacket(); len(rst) > 0 {
+							_ = b.writeRawTun(rst)
+						}
+						if e.IsSynOnly() {
+							b.natMu.Lock()
+							k := l3OutKey{srcIP: e.OrigSrcIP, srcPort: e.OrigSrcPort, dstIP: e.OrigDstIP, dstPort: e.OrigDstPort}
+							b.natBypassFlows[k] = now.Add(10 * time.Second)
+							b.natMu.Unlock()
+						}
+						notifiedSlots[e.SlotIdx] = struct{}{}
+					}
+					if b.pool != nil {
+						for sIdx := range notifiedSlots {
+							go b.pool.RecordSlotStall(sIdx, "l3nat_blackhole")
+						}
+					}
+				}
 			}
-			now := time.Now()
 			b.natMu.Lock()
 			for k, exp := range b.natBypassFlows {
 				if now.After(exp) {
@@ -585,6 +607,20 @@ func (b *Bridge) pruneNATLoop() {
 				}
 			}
 			b.natMu.Unlock()
+		}
+	}
+}
+
+// FlushSlotNAT immediately terminates all L3 NAT Fast-Path flows bound to slotIdx
+// and injects TCP RSTs into the TUN so YouTube/media sockets reconnect cleanly on another slot.
+func (b *Bridge) FlushSlotNAT(slotIdx int) {
+	if b == nil || b.l3nat == nil {
+		return
+	}
+	removed := b.l3nat.FlushSlotFlows(slotIdx)
+	for i := range removed {
+		if rst := removed[i].ResetPacket(); len(rst) > 0 {
+			_ = b.writeRawTun(rst)
 		}
 	}
 }
@@ -716,14 +752,19 @@ func (b *Bridge) InvalidateSlot(slotIdx int) {
 	b.dotMu.Unlock()
 
 	if b.l3nat != nil {
+		b.FlushSlotNAT(slotIdx)
+		var remTuns []uint64
 		b.natMu.Lock()
 		for tid, sidx := range b.regNatTuns {
 			if sidx == slotIdx {
 				delete(b.regNatTuns, tid)
-				b.l3nat.RemoveTunnel(tid)
+				remTuns = append(remTuns, tid)
 			}
 		}
 		b.natMu.Unlock()
+		for _, tid := range remTuns {
+			b.l3nat.RemoveTunnel(tid)
+		}
 	}
 }
 
@@ -940,9 +981,16 @@ func (b *Bridge) tryHandleFastPathNAT(pkt []byte) bool {
 	flags := pkt[ihl+13]
 	isSYN := flags&0x02 != 0 && flags&0x10 == 0
 	isFinRst := flags&0x05 != 0
+	doff := int(pkt[ihl+12]>>4) * 4
+	hasPayload := doff >= 20 && totalLen > ihl+doff
+	clientSeq := binary.BigEndian.Uint32(pkt[ihl+4 : ihl+8])
+	var clientAck uint32
+	if flags&0x10 != 0 { // ACK bit
+		clientAck = binary.BigEndian.Uint32(pkt[ihl+8 : ihl+12])
+	}
 	key := l3OutKey{srcIP: srcIP, srcPort: srcPort, dstIP: dstIP, dstPort: dstPort}
 
-	if entry, found := b.l3nat.LookupOutbound(key, isFinRst); found {
+	if entry, found := b.l3nat.LookupOutboundPkt(key, isFinRst, isSYN, hasPayload, clientAck); found {
 		rawTun, hasRaw := b.pool.GetRawL3(entry.SlotIdx)
 		if hasRaw && rawTun.ID() == entry.TunnelID {
 			out := make([]byte, totalLen)
@@ -1023,7 +1071,7 @@ func (b *Bridge) tryHandleFastPathNAT(pkt []byte) bool {
 	// Fast 0ms path: IPv4 already cached inside the chosen tunnel's netstack.
 	if realIP, hit := rawTun.LookupIPv4Cached(dom); hit {
 		b.ensureNatDemux(rawTun, slotIdx)
-		if entry, inserted := b.l3nat.InsertWithClass(srcIP, srcPort, dstIP, dstPort, realIP, rawTun.LocalIPv4(), maxMSS, slotIdx, rawTun.ID(), int(flowClass)); inserted {
+		if entry, inserted := b.l3nat.InsertWithClassSeq(srcIP, srcPort, dstIP, dstPort, realIP, rawTun.LocalIPv4(), maxMSS, slotIdx, rawTun.ID(), int(flowClass), clientSeq); inserted {
 			markNatActive(slotIdx, flowClass)
 			out := make([]byte, totalLen)
 			copy(out, pkt[:totalLen])
@@ -1086,7 +1134,7 @@ func (b *Bridge) tryHandleFastPathNAT(pkt []byte) bool {
 			return
 		}
 		b.ensureNatDemux(rawTun, slotIdx)
-		entry, inserted := b.l3nat.InsertWithClass(srcIP, srcPort, dstIP, dstPort, realIP, rawTun.LocalIPv4(), maxMSS, slotIdx, rawTun.ID(), int(flowClass))
+		entry, inserted := b.l3nat.InsertWithClassSeq(srcIP, srcPort, dstIP, dstPort, realIP, rawTun.LocalIPv4(), maxMSS, slotIdx, rawTun.ID(), int(flowClass), clientSeq)
 		if !inserted {
 			fallback()
 			return

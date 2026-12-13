@@ -25,7 +25,7 @@ jobs:
           RESIGATE_INDEX_PRIVKEY: ${{ secrets.RESIGATE_INDEX_PRIVKEY }}
         run: |
           mkdir -p ../dist
-          go run ./cmd/indexgen -probe -include-community -max-nodes 100 -max-community 25 -ttl 6h -out ../dist/index_v1.json.gz
+          go run ./cmd/indexgen -probe -include-community -max-nodes 100 -max-community 40 -ttl 6h -out ../dist/index_v1.json.gz
 
       - name: Upload index artifact
         uses: actions/upload-artifact@v4

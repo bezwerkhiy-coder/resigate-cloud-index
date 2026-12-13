@@ -1,0 +1,122 @@
+package tunbridge
+
+import (
+	"encoding/binary"
+	"testing"
+	"time"
+)
+
+func TestBuildIPv4TCPRSTChecksumsAndFlags(t *testing.T) {
+	src := [4]byte{142, 250, 74, 14}
+	dst := [4]byte{10, 88, 0, 2}
+
+	rst := BuildIPv4TCPRST(src, 443, dst, 51234, 9001, 0, false)
+	if len(rst) != 40 || rst[0]>>4 != 4 || rst[9] != 6 {
+		t.Fatalf("unexpected RST packet shape len=%d ver=%d proto=%d", len(rst), rst[0]>>4, rst[9])
+	}
+	if rst[33] != 0x04 {
+		t.Fatalf("expected plain RST flag 0x04, got 0x%02x", rst[33])
+	}
+	if onesComplementChecksum(rst[:20]) != 0 {
+		t.Fatal("invalid IPv4 header checksum on plain RST")
+	}
+	var pseudo [12]byte
+	copy(pseudo[0:4], src[:])
+	copy(pseudo[4:8], dst[:])
+	pseudo[9] = 6
+	binary.BigEndian.PutUint16(pseudo[10:12], 20)
+	if onesComplementChecksum(pseudo[:], rst[20:40]) != 0 {
+		t.Fatal("invalid TCP checksum on plain RST")
+	}
+
+	rstAck := BuildIPv4TCPRST(src, 443, dst, 51235, 0, 12346, true)
+	if rstAck[33] != 0x14 {
+		t.Fatalf("expected RST|ACK flag 0x14, got 0x%02x", rstAck[33])
+	}
+	if binary.BigEndian.Uint32(rstAck[28:32]) != 12346 {
+		t.Fatalf("expected RST|ACK ack=12346, got %d", binary.BigEndian.Uint32(rstAck[28:32]))
+	}
+	if onesComplementChecksum(pseudo[:], rstAck[20:40]) != 0 {
+		t.Fatal("invalid TCP checksum on RST|ACK")
+	}
+}
+
+func TestL3NatPopStalledFlowsAndFlushSlotFlows(t *testing.T) {
+	tbl := NewL3NatTable()
+	var removedCount int
+	tbl.SetOnRemove(func(L3NatEntry) {
+		removedCount++
+	})
+
+	origSrc := [4]byte{10, 88, 0, 2}
+	origDst := [4]byte{198, 18, 0, 10}
+	realDst := [4]byte{142, 250, 74, 14}
+	tunLoc := [4]byte{10, 211, 1, 7}
+
+	// 1. SYN blackhole flow: 2 SYNs with no SYN-ACK after 4s must pop + emit RST|ACK.
+	e1, ok := tbl.InsertWithClassSeq(origSrc, 50001, origDst, 443, realDst, tunLoc, 1240, 2, 100, 1, 777)
+	if !ok {
+		t.Fatal("InsertWithClassSeq e1 failed")
+	}
+	k1 := l3OutKey{origSrc, 50001, origDst, 443}
+	tbl.LookupOutboundPkt(k1, false, true, false, 0)
+	// Force backdated timestamps for deterministic blackhole test.
+	tbl.mu.Lock()
+	tbl.outbound[k1].lastRxAt = time.Now().Add(-5 * time.Second)
+	tbl.outbound[k1].lastTxAt = time.Now().Add(-1 * time.Second)
+	tbl.mu.Unlock()
+
+	// 2. Active mid-stream data blackhole: server previously replied, then 3 outbound packets got zero RX for 6s.
+	if _, ok := tbl.InsertWithClassSeq(origSrc, 50002, origDst, 443, realDst, tunLoc, 1240, 2, 100, 1, 888); !ok {
+		t.Fatal("InsertWithClassSeq e2 failed")
+	}
+	k2 := l3OutKey{origSrc, 50002, origDst, 443}
+	tbl.mu.Lock()
+	tbl.outbound[k2].synOnly = false
+	tbl.outbound[k2].lastRxAt = time.Now().Add(-7 * time.Second)
+	tbl.outbound[k2].lastTxAt = time.Now().Add(-1 * time.Second)
+	tbl.outbound[k2].txPktsSinceRx = 3
+	tbl.outbound[k2].lastClientAck = 424242
+	tbl.mu.Unlock()
+
+	// 3. Healthy active flow on slot 1 must NOT be flagged stalled.
+	if _, ok := tbl.InsertWithClassSeq(origSrc, 50003, origDst, 443, realDst, tunLoc, 1240, 1, 101, 1, 999); !ok {
+		t.Fatal("InsertWithClassSeq e3 failed")
+	}
+	k3 := l3OutKey{origSrc, 50003, origDst, 443}
+	tbl.mu.Lock()
+	tbl.outbound[k3].synOnly = false
+	tbl.outbound[k3].lastRxAt = time.Now().Add(-1 * time.Second)
+	tbl.outbound[k3].lastTxAt = time.Now()
+	tbl.mu.Unlock()
+
+	stalled := tbl.PopStalledFlows(time.Now(), 4*time.Second, 6*time.Second)
+	if len(stalled) != 2 {
+		t.Fatalf("expected 2 stalled flows popped, got %d", len(stalled))
+	}
+	for _, s := range stalled {
+		pkt := s.ResetPacket()
+		if len(pkt) != 40 {
+			t.Fatalf("expected 40-byte RST packet, got %d", len(pkt))
+		}
+		if s.OrigSrcPort == 50001 && pkt[33] != 0x14 {
+			t.Fatalf("expected RST|ACK for SYN blackhole, got 0x%02x", pkt[33])
+		}
+		if s.OrigSrcPort == 50002 && binary.BigEndian.Uint32(pkt[24:28]) != 424242 {
+			t.Fatalf("expected data RST seq=424242, got %d", binary.BigEndian.Uint32(pkt[24:28]))
+		}
+	}
+	if _, still := tbl.LookupOutbound(k3, false); !still {
+		t.Fatal("healthy flow e3 should remain in NAT table")
+	}
+
+	// Verify FlushSlotFlows removes remaining slot 1 flows and triggers onRemove.
+	_ = e1
+	flushed := tbl.FlushSlotFlows(1)
+	if len(flushed) != 1 || flushed[0].OrigSrcPort != 50003 {
+		t.Fatalf("expected FlushSlotFlows(1) to return e3, got %+v", flushed)
+	}
+	if removedCount != 3 {
+		t.Fatalf("expected onRemove callback invoked 3 times, got %d", removedCount)
+	}
+}

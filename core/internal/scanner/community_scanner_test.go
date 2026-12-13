@@ -20,6 +20,18 @@ func TestCommunityCandidatePriorityAndPauseGuard(t *testing.T) {
 	if communityCandidatePriority(reality) <= communityCandidatePriority(plainTCP) {
 		t.Fatalf("REALITY+XHTTP on :443 must outrank plain non-TLS on high port")
 	}
+	warmNode := catalog.ProxyCandidate{Protocol: "vless", Security: "reality", TransportType: "tcp", Port: 443, SourceName: "warm_cache"}
+	cloudNode := catalog.ProxyCandidate{Protocol: "vless", Security: "tls", TransportType: "ws", Port: 443, SourceName: "cloud_index"}
+	rawFeedNode := catalog.ProxyCandidate{Protocol: "vless", Security: "reality", TransportType: "xhttp", Port: 443, WhitelistFeed: true}
+	if communityCandidatePriorityWithMode(cloudNode, true) <= communityCandidatePriorityWithMode(rawFeedNode, true) {
+		t.Fatalf("cloud_index pre-verified node must outrank raw whitelist feed so maxProbes never starves index nodes")
+	}
+	if communityCandidatePriorityWithMode(warmNode, true) <= communityCandidatePriorityWithMode(cloudNode, true) {
+		t.Fatalf("warm_cache node should outrank cloud_index cold node")
+	}
+	if communityCandidatePriorityWithMode(hy2, true) >= communityCandidatePriorityWithMode(hy2, false) {
+		t.Fatalf("PreferTCP mode must demote UDP/QUIC hysteria2 priority")
+	}
 
 	if !hasPublicResolvedIP([]string{"142.250.74.196"}) {
 		t.Fatalf("expected public Google IP to pass DNS sanity check")

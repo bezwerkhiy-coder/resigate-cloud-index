@@ -52,28 +52,29 @@ func TestParseSubscriptionAllFourFormatsAndDedupe(t *testing.T) {
 	_, _ = rand.Read(pbkRaw)
 	pbk := base64.RawURLEncoding.EncodeToString(pbkRaw)
 
-	// 1. Plaintext + Vision filtering + SSRF filtering + /24 cap
+	// 1. Plaintext + Vision support + unknown-flow filtering + SSRF filtering + /24 cap
 	plain := strings.Join([]string{
 		"vless://11111111-2222-3333-4444-555555555555@198.51.100.1:443?security=reality&type=tcp&sni=www.microsoft.com&pbk=" + pbk + "&sid=a1b2#R1",
-		"vless://11111111-2222-3333-4444-555555555555@198.51.100.2:443?security=reality&flow=xtls-rprx-vision&pbk=" + pbk + "#VisionSkipped",
+		"vless://11111111-2222-3333-4444-555555555555@198.51.100.2:443?security=reality&type=tcp&flow=xtls-rprx-vision&sni=www.microsoft.com&pbk=" + pbk + "#VisionOK",
+		"vless://11111111-2222-3333-4444-555555555555@198.51.100.3:443?security=reality&flow=xtls-rprx-direct&pbk=" + pbk + "#UnsupportedFlowSkipped",
 		"vless://11111111-2222-3333-4444-555555555555@192.168.1.50:443?security=tls&type=ws#SSRFBlocked",
 		"hy2://secretpass@203.0.113.5:443?sni=cdn.example.com&obfs=salamander&obfs-password=xyz#HY2Node",
 		"hy2://secretpass@203.0.113.5:443?sni=cdn.example.com&obfs=salamander&obfs-password=xyz#Duplicate",
 	}, "\n")
 
 	cands, total := ParseSubscriptionPayload([]byte(plain), "test_plain", false, false)
-	if total != 5 {
-		t.Fatalf("expected 5 total URIs seen, got %d", total)
+	if total != 6 {
+		t.Fatalf("expected 6 total URIs seen, got %d", total)
 	}
-	if len(cands) != 2 {
-		t.Fatalf("expected 2 valid unique non-vision non-SSRF candidates, got %d", len(cands))
+	if len(cands) != 3 {
+		t.Fatalf("expected 3 valid unique (R1 + VisionOK + HY2Node) candidates, got %d", len(cands))
 	}
 
 	// 2. Base64 subscription
 	b64 := base64.StdEncoding.EncodeToString([]byte(plain))
 	candsB64, _ := ParseSubscriptionPayload([]byte(b64), "test_b64", false, false)
-	if len(candsB64) != 2 {
-		t.Fatalf("expected 2 candidates from base64 sub, got %d", len(candsB64))
+	if len(candsB64) != 3 {
+		t.Fatalf("expected 3 candidates from base64 sub, got %d", len(candsB64))
 	}
 
 	// 3. Sing-box JSON subscription

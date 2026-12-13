@@ -13,6 +13,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
@@ -20,21 +21,24 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	utls "github.com/refraction-networking/utls"
 	"golang.org/x/net/http2"
 )
 
-// VlessConfig stores parsed vless:// URI connection parameters (REALITY/TLS + XHTTP/WS/gRPC/TCP).
+// VlessConfig stores parsed vless:// URI connection parameters (REALITY/TLS + XHTTP/WS/gRPC/HTTPUpgrade/TCP + Vision).
 type VlessConfig struct {
 	UUID          [16]byte
 	Host          string
@@ -42,11 +46,11 @@ type VlessConfig struct {
 	SNI           string
 	Fingerprint   string
 	Security      string // reality | tls | none
-	Flow          string // e.g. xtls-rprx-vision (filtered in community scan until vision framing is added)
+	Flow          string // "" | xtls-rprx-vision | xtls-rprx-vision-udp443
 	PublicKeyHex  string
 	PublicKey     [32]byte
 	ShortID       []byte
-	TransportType string // xhttp | tcp | ws | grpc
+	TransportType string // xhttp | tcp | ws | grpc | httpupgrade
 	Path          string
 	ServiceName   string
 	HostHeader    string
@@ -55,14 +59,33 @@ type VlessConfig struct {
 	RawURI        string
 }
 
+func normalizeVisionFlow(flow string) string {
+	switch strings.ToLower(strings.TrimSpace(flow)) {
+	case "xtls-rprx-vision", "xtls-rprx-vision-udp443":
+		return "xtls-rprx-vision"
+	default:
+		return ""
+	}
+}
+
+func isVisionFlow(flow string) bool {
+	return normalizeVisionFlow(flow) != ""
+}
+
 // IsSupported reports whether this VLESS link uses a security, flow, and transport combination
 // natively implemented by VlessXHTTPSlot.
 func (c *VlessConfig) IsSupported() bool {
 	if c == nil || c.Host == "" || c.Port <= 0 || c.Port > 65535 {
 		return false
 	}
-	if strings.TrimSpace(c.Flow) != "" {
-		return false
+	flow := strings.ToLower(strings.TrimSpace(c.Flow))
+	if flow != "" {
+		if !isVisionFlow(flow) {
+			return false
+		}
+		if c.TransportType != "tcp" || (c.Security != "reality" && c.Security != "tls") {
+			return false
+		}
 	}
 	switch c.Security {
 	case "reality":
@@ -74,7 +97,7 @@ func (c *VlessConfig) IsSupported() bool {
 		return false
 	}
 	switch c.TransportType {
-	case "tcp", "ws", "xhttp", "grpc":
+	case "tcp", "ws", "xhttp", "grpc", "httpupgrade":
 		return true
 	default:
 		return false
@@ -194,8 +217,13 @@ func decodeFlexibleBase64(s string) ([]byte, error) {
 	return base64.StdEncoding.DecodeString(s)
 }
 
-// EncodeVLESSRequest formats a VLESS v0 binary header (version 0, UUID, addons=0, command, port, addr).
+// EncodeVLESSRequest formats a VLESS v0 binary header without addons.
 func EncodeVLESSRequest(uuid [16]byte, command byte, address string) ([]byte, error) {
+	return EncodeVLESSRequestWithFlow(uuid, "", command, address)
+}
+
+// EncodeVLESSRequestWithFlow formats a VLESS v0 binary header with optional Protobuf Addons{Flow: ...}.
+func EncodeVLESSRequestWithFlow(uuid [16]byte, flow string, command byte, address string) ([]byte, error) {
 	host, portStr, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, err
@@ -204,11 +232,20 @@ func EncodeVLESSRequest(uuid [16]byte, command byte, address string) ([]byte, er
 	if err != nil || p <= 0 || p > 65535 {
 		return nil, fmt.Errorf("invalid port %q", portStr)
 	}
-	buf := make([]byte, 0, 32+len(host))
-	buf = append(buf, 0x00)       // Version 0
-	buf = append(buf, uuid[:]...) // 16-byte UUID
-	buf = append(buf, 0x00)       // Addons length = 0
-	buf = append(buf, command)    // 0x01 TCP, 0x02 UDP
+	var addons []byte
+	if norm := normalizeVisionFlow(flow); norm != "" {
+		// proto3 Addons { string Flow = 1; } -> field 1, wire type 2 (0x0a), length, utf8 bytes.
+		addons = make([]byte, 2+len(norm))
+		addons[0] = 0x0a
+		addons[1] = byte(len(norm))
+		copy(addons[2:], norm)
+	}
+	buf := make([]byte, 0, 32+len(addons)+len(host))
+	buf = append(buf, 0x00)              // Version 0
+	buf = append(buf, uuid[:]...)        // 16-byte UUID
+	buf = append(buf, byte(len(addons))) // Addons length
+	buf = append(buf, addons...)         // Protobuf addons (empty or Flow)
+	buf = append(buf, command)           // 0x01 TCP, 0x02 UDP
 	buf = binary.BigEndian.AppendUint16(buf, uint16(p))
 
 	if ip, err := netip.ParseAddr(strings.TrimSpace(host)); err == nil {
@@ -310,9 +347,14 @@ func (v *VlessXHTTPSlot) ProtocolBadge() string {
 		return "VLESS-XHTTP"
 	case "ws":
 		return "VLESS-WS"
+	case "httpupgrade":
+		return "VLESS-UPGRADE"
 	case "grpc":
 		return "VLESS-gRPC"
 	default:
+		if isVisionFlow(v.cfg.Flow) {
+			return "VLESS-VISION"
+		}
 		if v.cfg.Security == "reality" {
 			return "VLESS-REALITY"
 		}
@@ -329,24 +371,29 @@ func (v *VlessXHTTPSlot) SetPowerIdle(idle bool) {
 }
 
 func (v *VlessXHTTPSlot) dialSecuredBase(ctx context.Context) (net.Conn, error) {
+	conn, _, err := v.dialSecuredBaseWithRaw(ctx)
+	return conn, err
+}
+
+func (v *VlessXHTTPSlot) dialSecuredBaseWithRaw(ctx context.Context) (net.Conn, net.Conn, error) {
 	d := net.Dialer{Timeout: 6 * time.Second}
 	raw, err := d.DialContext(ctx, "tcp", v.endpoint)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if v.cfg.Security == "none" {
-		return raw, nil
+		return raw, raw, nil
 	}
 	if v.cfg.Security == "reality" {
 		uc, err := v.dialRealityTLS(ctx, raw)
 		if err != nil {
 			_ = raw.Close()
-			return nil, err
+			return nil, nil, err
 		}
-		return uc, nil
+		return uc, raw, nil
 	}
 	alpn := []string{"h2", "http/1.1"}
-	if v.cfg.TransportType == "ws" {
+	if v.cfg.TransportType == "ws" || v.cfg.TransportType == "httpupgrade" {
 		alpn = []string{"http/1.1"}
 	} else if v.cfg.TransportType == "grpc" {
 		alpn = []string{"h2"}
@@ -358,13 +405,17 @@ func (v *VlessXHTTPSlot) dialSecuredBase(ctx context.Context) (net.Conn, error) 
 	}, selectUTLSFingerprint(v.cfg.Fingerprint), alpn)
 	if err != nil {
 		_ = raw.Close()
-		return nil, err
+		return nil, nil, err
 	}
 	if err := uc.HandshakeContext(ctx); err != nil {
 		_ = raw.Close()
-		return nil, err
+		return nil, nil, err
 	}
-	return uc, nil
+	if isVisionFlow(v.cfg.Flow) && uc.ConnectionState().Version != utls.VersionTLS13 {
+		_ = uc.Close()
+		return nil, nil, fmt.Errorf("vless vision requires outer TLS 1.3 (got 0x%04x)", uc.ConnectionState().Version)
+	}
+	return uc, raw, nil
 }
 
 func dialUTLSWithALPN(raw net.Conn, cfg *utls.Config, fp utls.ClientHelloID, alpn []string) (*utls.UConn, error) {
@@ -395,7 +446,7 @@ func (v *VlessXHTTPSlot) dialRealityTLS(ctx context.Context, raw net.Conn) (net.
 		return nil, fmt.Errorf("reality pubkey: %w", err)
 	}
 	alpn := []string{"h2", "http/1.1"}
-	if v.cfg.TransportType == "ws" {
+	if v.cfg.TransportType == "ws" || v.cfg.TransportType == "httpupgrade" {
 		alpn = []string{"http/1.1"}
 	} else if v.cfg.TransportType == "grpc" {
 		alpn = []string{"h2"}
@@ -513,8 +564,12 @@ func (v *VlessXHTTPSlot) DialContext(ctx context.Context, network, address strin
 	cmd := byte(0x01)
 	if strings.HasPrefix(strings.ToLower(network), "udp") {
 		cmd = 0x02
+		if _, pStr, err := net.SplitHostPort(address); err == nil && pStr == "443" &&
+			strings.EqualFold(strings.TrimSpace(v.cfg.Flow), "xtls-rprx-vision") {
+			return nil, errors.New("vless xtls-rprx-vision blocks QUIC udp/443 without -udp443 flow")
+		}
 	}
-	reqHdr, err := EncodeVLESSRequest(v.cfg.UUID, cmd, address)
+	reqHdr, err := EncodeVLESSRequestWithFlow(v.cfg.UUID, v.cfg.Flow, cmd, address)
 	if err != nil {
 		return nil, err
 	}
@@ -534,7 +589,7 @@ func (v *VlessXHTTPSlot) DialContext(ctx context.Context, network, address strin
 		v.txBytes.Add(uint64(len(reqHdr)))
 		return &countedConn{Conn: stream, tx: &v.txBytes, rx: &v.rxBytes}, nil
 	}
-	base, err := v.dialSecuredBase(ctx)
+	base, rawTCP, err := v.dialSecuredBaseWithRaw(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -543,7 +598,13 @@ func (v *VlessXHTTPSlot) DialContext(ctx context.Context, network, address strin
 	switch v.cfg.TransportType {
 	case "ws":
 		stream, err = v.openWSStream(base, reqHdr)
+	case "httpupgrade":
+		stream, err = v.openHTTPUpgradeStream(base, reqHdr)
 	default:
+		if isVisionFlow(v.cfg.Flow) {
+			vc := newVisionConn(base, rawTCP, v.cfg.UUID, reqHdr)
+			return &countedConn{Conn: vc, tx: &v.txBytes, rx: &v.rxBytes}, nil
+		}
 		_, err = base.Write(reqHdr)
 		stream = &vlessRespConn{Conn: base}
 	}
@@ -816,6 +877,556 @@ func (v *VlessXHTTPSlot) openWSStream(base net.Conn, initialPayload []byte) (net
 	return &vlessRespConn{Conn: wsConn}, nil
 }
 
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (b *bufferedConn) Read(p []byte) (int, error) {
+	return b.r.Read(p)
+}
+
+func (v *VlessXHTTPSlot) openHTTPUpgradeStream(base net.Conn, initialPayload []byte) (net.Conn, error) {
+	path := v.cfg.Path
+	if path == "" || !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	req := fmt.Sprintf(
+		"GET %s HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nUser-Agent: Mozilla/5.0\r\n\r\n",
+		path, v.cfg.HostHeader,
+	)
+	if _, err := io.WriteString(base, req); err != nil {
+		return nil, err
+	}
+	br := bufio.NewReader(base)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		return nil, fmt.Errorf("httpupgrade failed: %s", resp.Status)
+	}
+	bc := &bufferedConn{Conn: base, r: br}
+	if len(initialPayload) > 0 {
+		if _, err := bc.Write(initialPayload); err != nil {
+			_ = bc.Close()
+			return nil, err
+		}
+	}
+	return &vlessRespConn{Conn: bc}, nil
+}
+
+const (
+	visionCmdContinue byte = 0x00
+	visionCmdEnd      byte = 0x01
+	visionCmdDirect   byte = 0x02
+	visionMaxBlockLen      = 8192
+)
+
+var (
+	visionTLS13SupportedVersions = []byte{0x00, 0x2b, 0x00, 0x02, 0x03, 0x04}
+	visionTestSeed               = [4]uint32{900, 500, 900, 256}
+)
+
+const (
+	visionReadPadding  = 0
+	visionReadPlainTLS = 1
+	visionReadDirect   = 2
+)
+
+type visionConn struct {
+	tlsConn        net.Conn
+	rawConn        net.Conn
+	uuid           [16]byte
+	pendingHeader  []byte
+	wroteUUID      bool
+	switchedDirect atomic.Bool
+
+	stateMu              sync.Mutex
+	packetsToFilter      int
+	isInnerTLS           bool
+	isTLS12OrAbove       bool
+	enableXTLS           bool
+	remainingServerHello int
+	cipherSuite          uint16
+
+	writeMu      sync.Mutex
+	writePadding bool
+	writeDirect  bool
+
+	readMu           sync.Mutex
+	readRespDone     bool
+	readMode         int
+	readUUIDChecked  bool
+	remainingCmd     int
+	remainingContent int
+	remainingPadding int
+	currentCmd       byte
+	readInBuf        []byte
+	readPlainBuf     []byte
+	directPrefix     []byte
+}
+
+func newVisionConn(tlsConn, rawConn net.Conn, uuid [16]byte, vlessHeader []byte) *visionConn {
+	return &visionConn{
+		tlsConn:          tlsConn,
+		rawConn:          rawConn,
+		uuid:             uuid,
+		pendingHeader:    append([]byte(nil), vlessHeader...),
+		packetsToFilter:  8,
+		writePadding:     true,
+		readMode:         visionReadPadding,
+		remainingCmd:     -1,
+		remainingContent: -1,
+		remainingPadding: -1,
+	}
+}
+
+func (v *visionConn) filterTLS(data []byte) (isInnerTLS, isTLS12OrAbove, enableXTLS bool, packetsLeft int) {
+	v.stateMu.Lock()
+	defer v.stateMu.Unlock()
+	if v.packetsToFilter > 0 {
+		v.packetsToFilter--
+		if len(data) >= 6 {
+			if data[0] == 0x16 && data[1] == 0x03 && data[2] == 0x03 && data[5] == 0x02 {
+				v.remainingServerHello = int(binary.BigEndian.Uint16(data[3:5])) + 5
+				v.isTLS12OrAbove = true
+				v.isInnerTLS = true
+				if len(data) >= 79 && v.remainingServerHello >= 79 {
+					sidLen := int(data[43])
+					if 43+sidLen+3 <= len(data) {
+						v.cipherSuite = binary.BigEndian.Uint16(data[43+sidLen+1 : 43+sidLen+3])
+					}
+				}
+			} else if data[0] == 0x16 && data[1] == 0x03 && data[5] == 0x01 {
+				v.isInnerTLS = true
+			}
+		}
+		if v.remainingServerHello > 0 {
+			end := v.remainingServerHello
+			if end > len(data) {
+				end = len(data)
+			}
+			v.remainingServerHello -= len(data)
+			if bytes.Contains(data[:end], visionTLS13SupportedVersions) {
+				if v.cipherSuite != 0x1305 {
+					v.enableXTLS = true
+				}
+				v.packetsToFilter = 0
+			} else if v.remainingServerHello <= 0 {
+				v.packetsToFilter = 0
+			}
+		}
+	}
+	return v.isInnerTLS, v.isTLS12OrAbove, v.enableXTLS, v.packetsToFilter
+}
+
+func isCompleteTLSAppDataRecords(b []byte) bool {
+	if len(b) < 5 {
+		return false
+	}
+	i := 0
+	for i < len(b) {
+		if i+5 > len(b) {
+			return false
+		}
+		if b[i] != 0x17 || b[i+1] != 0x03 || b[i+2] != 0x03 {
+			return false
+		}
+		recLen := int(binary.BigEndian.Uint16(b[i+3 : i+5]))
+		i += 5
+		if i+recLen > len(b) {
+			return false
+		}
+		i += recLen
+	}
+	return i == len(b)
+}
+
+func reshapeVisionChunks(p []byte) [][]byte {
+	const maxContent = visionMaxBlockLen - 21
+	if len(p) <= maxContent {
+		return [][]byte{p}
+	}
+	var out [][]byte
+	for len(p) > maxContent {
+		splitAt := bytes.LastIndex(p[:maxContent], []byte{0x17, 0x03, 0x03})
+		if splitAt < 21 {
+			splitAt = maxContent
+		}
+		out = append(out, p[:splitAt])
+		p = p[splitAt:]
+	}
+	if len(p) > 0 {
+		out = append(out, p)
+	}
+	return out
+}
+
+func buildVisionPaddedBlock(content []byte, cmd byte, uuid *[16]byte, longPadding bool) []byte {
+	cLen := len(content)
+	var padLen int
+	if cLen < int(visionTestSeed[0]) && longPadding {
+		rBig, _ := rand.Int(rand.Reader, big.NewInt(int64(visionTestSeed[1])))
+		padLen = int(rBig.Int64()) + int(visionTestSeed[2]) - cLen
+	} else {
+		rBig, _ := rand.Int(rand.Reader, big.NewInt(int64(visionTestSeed[3])))
+		padLen = int(rBig.Int64())
+	}
+	if padLen < 0 {
+		padLen = 0
+	}
+	maxPad := visionMaxBlockLen - 21 - cLen
+	if padLen > maxPad {
+		padLen = maxPad
+	}
+	extra := 0
+	if uuid != nil {
+		extra = 16
+	}
+	buf := make([]byte, extra+5+cLen+padLen)
+	off := 0
+	if uuid != nil {
+		copy(buf[0:16], uuid[:])
+		off = 16
+	}
+	buf[off] = cmd
+	binary.BigEndian.PutUint16(buf[off+1:off+3], uint16(cLen))
+	binary.BigEndian.PutUint16(buf[off+3:off+5], uint16(padLen))
+	copy(buf[off+5:off+5+cLen], content)
+	return buf
+}
+
+func (v *visionConn) ensureVLESSHeaderFlushedIfNeeded() {
+	v.writeMu.Lock()
+	defer v.writeMu.Unlock()
+	if len(v.pendingHeader) == 0 {
+		return
+	}
+	block := buildVisionPaddedBlock(nil, visionCmdContinue, &v.uuid, true)
+	v.wroteUUID = true
+	combined := make([]byte, 0, len(v.pendingHeader)+len(block))
+	combined = append(combined, v.pendingHeader...)
+	combined = append(combined, block...)
+	v.pendingHeader = nil
+	_, _ = v.tlsConn.Write(combined)
+}
+
+func (v *visionConn) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	v.writeMu.Lock()
+	defer v.writeMu.Unlock()
+
+	if v.writeDirect && v.rawConn != nil {
+		return v.rawConn.Write(p)
+	}
+	if !v.writePadding {
+		if len(v.pendingHeader) > 0 {
+			comb := make([]byte, len(v.pendingHeader)+len(p))
+			copy(comb, v.pendingHeader)
+			copy(comb[len(v.pendingHeader):], p)
+			v.pendingHeader = nil
+			if _, err := v.tlsConn.Write(comb); err != nil {
+				return 0, err
+			}
+			return len(p), nil
+		}
+		return v.tlsConn.Write(p)
+	}
+
+	isInnerTLS, isTLS12OrAbove, enableXTLS, packetsLeft := v.filterTLS(p)
+	isComplete := isCompleteTLSAppDataRecords(p)
+	chunks := reshapeVisionChunks(p)
+
+	var wire bytes.Buffer
+	if len(v.pendingHeader) > 0 {
+		wire.Write(v.pendingHeader)
+		v.pendingHeader = nil
+	}
+
+	longPad := isInnerTLS
+	switchDirectNow := false
+	for i, chunk := range chunks {
+		var uPtr *[16]byte
+		if !v.wroteUUID {
+			uPtr = &v.uuid
+			v.wroteUUID = true
+		}
+		isAppData := isInnerTLS && len(chunk) >= 6 && chunk[0] == 0x17 && chunk[1] == 0x03 && chunk[2] == 0x03 && isComplete
+		cmd := visionCmdContinue
+		if isAppData {
+			if enableXTLS {
+				switchDirectNow = true
+			}
+			if i == len(chunks)-1 {
+				cmd = visionCmdEnd
+				if enableXTLS {
+					cmd = visionCmdDirect
+				}
+			}
+			wire.Write(buildVisionPaddedBlock(chunk, cmd, uPtr, true))
+			v.writePadding = false
+			longPad = false
+			continue
+		}
+		if !isTLS12OrAbove && packetsLeft <= 1 {
+			v.writePadding = false
+			wire.Write(buildVisionPaddedBlock(chunk, visionCmdEnd, uPtr, longPad))
+			for _, rem := range chunks[i+1:] {
+				wire.Write(rem)
+			}
+			break
+		}
+		if i == len(chunks)-1 && !v.writePadding {
+			cmd = visionCmdEnd
+			if enableXTLS {
+				cmd = visionCmdDirect
+			}
+		}
+		wire.Write(buildVisionPaddedBlock(chunk, cmd, uPtr, longPad))
+	}
+
+	if _, err := v.tlsConn.Write(wire.Bytes()); err != nil {
+		return 0, err
+	}
+	if switchDirectNow && v.rawConn != nil {
+		v.writeDirect = true
+		v.switchedDirect.Store(true)
+	}
+	return len(p), nil
+}
+
+func (v *visionConn) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	v.ensureVLESSHeaderFlushedIfNeeded()
+
+	v.readMu.Lock()
+	defer v.readMu.Unlock()
+
+	if !v.readRespDone {
+		v.readRespDone = true
+		if err := ReadVLESSResponse(v.tlsConn); err != nil {
+			return 0, err
+		}
+	}
+
+	for {
+		if len(v.readPlainBuf) > 0 {
+			n := copy(p, v.readPlainBuf)
+			v.readPlainBuf = v.readPlainBuf[n:]
+			return n, nil
+		}
+		switch v.readMode {
+		case visionReadDirect:
+			if len(v.directPrefix) > 0 {
+				n := copy(p, v.directPrefix)
+				v.directPrefix = v.directPrefix[n:]
+				return n, nil
+			}
+			return v.rawConn.Read(p)
+		case visionReadPlainTLS:
+			return v.tlsConn.Read(p)
+		}
+
+		tmp := make([]byte, 8192)
+		n, err := v.tlsConn.Read(tmp)
+		if n > 0 {
+			v.readInBuf = append(v.readInBuf, tmp[:n]...)
+			v.processVisionReadBuf()
+			if len(v.readPlainBuf) > 0 {
+				continue
+			}
+		}
+		if err != nil {
+			if len(v.readPlainBuf) > 0 {
+				nCopy := copy(p, v.readPlainBuf)
+				v.readPlainBuf = v.readPlainBuf[nCopy:]
+				return nCopy, nil
+			}
+			return 0, err
+		}
+	}
+}
+
+func (v *visionConn) processVisionReadBuf() {
+	if !v.readUUIDChecked {
+		if len(v.readInBuf) < 21 {
+			if len(v.readInBuf) > 0 && v.readInBuf[0] != v.uuid[0] {
+				v.readUUIDChecked = true
+				v.readMode = visionReadPlainTLS
+				v.readPlainBuf = append(v.readPlainBuf, v.readInBuf...)
+				v.readInBuf = nil
+			}
+			return
+		}
+		v.readUUIDChecked = true
+		if bytes.Equal(v.readInBuf[:16], v.uuid[:]) {
+			v.readInBuf = v.readInBuf[16:]
+			v.remainingCmd = 5
+		} else {
+			v.readMode = visionReadPlainTLS
+			v.readPlainBuf = append(v.readPlainBuf, v.readInBuf...)
+			v.readInBuf = nil
+			return
+		}
+	}
+
+	var blockDecoded []byte
+	flushBlock := func() {
+		if len(blockDecoded) > 0 {
+			v.filterTLS(blockDecoded)
+			v.readPlainBuf = append(v.readPlainBuf, blockDecoded...)
+			blockDecoded = blockDecoded[:0]
+		}
+	}
+	for len(v.readInBuf) > 0 {
+		if v.remainingCmd > 0 {
+			b := v.readInBuf[0]
+			v.readInBuf = v.readInBuf[1:]
+			switch v.remainingCmd {
+			case 5:
+				v.currentCmd = b
+			case 4:
+				v.remainingContent = int(b) << 8
+			case 3:
+				v.remainingContent |= int(b)
+			case 2:
+				v.remainingPadding = int(b) << 8
+			case 1:
+				v.remainingPadding |= int(b)
+			}
+			v.remainingCmd--
+		} else if v.remainingContent > 0 {
+			take := v.remainingContent
+			if len(v.readInBuf) < take {
+				take = len(v.readInBuf)
+			}
+			blockDecoded = append(blockDecoded, v.readInBuf[:take]...)
+			v.readInBuf = v.readInBuf[take:]
+			v.remainingContent -= take
+		} else if v.remainingPadding > 0 {
+			skip := v.remainingPadding
+			if len(v.readInBuf) < skip {
+				skip = len(v.readInBuf)
+			}
+			v.readInBuf = v.readInBuf[skip:]
+			v.remainingPadding -= skip
+		}
+
+		if v.remainingCmd <= 0 && v.remainingContent <= 0 && v.remainingPadding <= 0 {
+			flushBlock()
+			switch v.currentCmd {
+			case visionCmdContinue:
+				v.remainingCmd = 5
+			case visionCmdDirect:
+				v.remainingCmd = -1
+				v.remainingContent = -1
+				v.remainingPadding = -1
+				if len(v.readInBuf) > 0 {
+					blockDecoded = append(blockDecoded, v.readInBuf...)
+					v.readInBuf = nil
+				}
+				v.readMode = visionReadDirect
+				v.switchedDirect.Store(true)
+				inPlain, rawTail := drainTLSInternalBuffers(v.tlsConn)
+				if len(inPlain) > 0 {
+					blockDecoded = append(blockDecoded, inPlain...)
+				}
+				if len(rawTail) > 0 {
+					v.directPrefix = append(v.directPrefix, rawTail...)
+				}
+				goto doneLoop
+			default:
+				v.remainingCmd = -1
+				v.remainingContent = -1
+				v.remainingPadding = -1
+				if len(v.readInBuf) > 0 {
+					blockDecoded = append(blockDecoded, v.readInBuf...)
+					v.readInBuf = nil
+				}
+				v.readMode = visionReadPlainTLS
+				goto doneLoop
+			}
+		}
+	}
+
+doneLoop:
+	flushBlock()
+}
+
+// drainTLSInternalBuffers extracts any unconsumed decrypted bytes (`input`) and unread coalesced
+// raw wire bytes (`rawInput`) buffered inside *utls.UConn / *utls.Conn / *tls.Conn right before switching
+// to raw XTLS Vision direct-copy so zero bytes are lost or corrupt outer decryption.
+func drainTLSInternalBuffers(c net.Conn) (inputPlain []byte, rawTail []byte) {
+	var target reflect.Value
+	switch tc := c.(type) {
+	case *utls.UConn:
+		if tc == nil || tc.Conn == nil {
+			return nil, nil
+		}
+		target = reflect.ValueOf(tc.Conn).Elem()
+	case *utls.Conn:
+		if tc == nil {
+			return nil, nil
+		}
+		target = reflect.ValueOf(tc).Elem()
+	case *tls.Conn:
+		if tc == nil {
+			return nil, nil
+		}
+		target = reflect.ValueOf(tc).Elem()
+	default:
+		return nil, nil
+	}
+	if !target.IsValid() || target.Kind() != reflect.Struct {
+		return nil, nil
+	}
+	if inF := target.FieldByName("input"); inF.IsValid() && inF.CanAddr() && inF.Type() == reflect.TypeOf(bytes.Reader{}) {
+		if rdr := (*bytes.Reader)(unsafe.Pointer(inF.UnsafeAddr())); rdr != nil && rdr.Len() > 0 {
+			inputPlain, _ = io.ReadAll(rdr)
+		}
+	}
+	if rawF := target.FieldByName("rawInput"); rawF.IsValid() && rawF.CanAddr() && rawF.Type() == reflect.TypeOf(bytes.Buffer{}) {
+		if buf := (*bytes.Buffer)(unsafe.Pointer(rawF.UnsafeAddr())); buf != nil && buf.Len() > 0 {
+			rawTail = append([]byte(nil), buf.Bytes()...)
+			buf.Reset()
+		}
+	}
+	return inputPlain, rawTail
+}
+
+func (v *visionConn) Close() error {
+	if v.switchedDirect.Load() && v.rawConn != nil {
+		return v.rawConn.Close()
+	}
+	return v.tlsConn.Close()
+}
+
+func (v *visionConn) LocalAddr() net.Addr  { return v.tlsConn.LocalAddr() }
+func (v *visionConn) RemoteAddr() net.Addr { return v.tlsConn.RemoteAddr() }
+func (v *visionConn) SetDeadline(t time.Time) error {
+	if v.rawConn != nil {
+		_ = v.rawConn.SetDeadline(t)
+	}
+	return v.tlsConn.SetDeadline(t)
+}
+func (v *visionConn) SetReadDeadline(t time.Time) error {
+	if v.rawConn != nil {
+		_ = v.rawConn.SetReadDeadline(t)
+	}
+	return v.tlsConn.SetReadDeadline(t)
+}
+func (v *visionConn) SetWriteDeadline(t time.Time) error {
+	if v.rawConn != nil {
+		_ = v.rawConn.SetWriteDeadline(t)
+	}
+	return v.tlsConn.SetWriteDeadline(t)
+}
+
 type vlessRespConn struct {
 	net.Conn
 	respOnce sync.Once
@@ -868,6 +1479,33 @@ func (v *VlessXHTTPSlot) Close() error {
 	})
 	return nil
 }
+
+type rwPipeConn struct {
+	r         io.ReadCloser
+	w         io.WriteCloser
+	addrStr   string
+	onClose   func()
+	closeOnce sync.Once
+}
+
+func (c *rwPipeConn) Read(p []byte) (int, error)  { return c.r.Read(p) }
+func (c *rwPipeConn) Write(p []byte) (int, error) { return c.w.Write(p) }
+func (c *rwPipeConn) Close() error {
+	var err error
+	c.closeOnce.Do(func() {
+		_ = c.w.Close()
+		err = c.r.Close()
+		if c.onClose != nil {
+			c.onClose()
+		}
+	})
+	return err
+}
+func (c *rwPipeConn) LocalAddr() net.Addr                { return stubAddr("127.0.0.1:0") }
+func (c *rwPipeConn) RemoteAddr() net.Addr               { return stubAddr(c.addrStr) }
+func (c *rwPipeConn) SetDeadline(t time.Time) error      { return nil }
+func (c *rwPipeConn) SetReadDeadline(t time.Time) error  { return nil }
+func (c *rwPipeConn) SetWriteDeadline(t time.Time) error { return nil }
 
 type countedConn struct {
 	net.Conn

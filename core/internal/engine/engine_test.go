@@ -3,6 +3,7 @@ package engine
 import (
 	"encoding/base64"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -323,5 +324,53 @@ func TestWarmCacheHandlesUnknownTierAndFastToggleNoPanic(t *testing.T) {
 	eng.recoverFromZeroHealthySlots()
 	if eng.lastZeroRecover.Load() != 0 {
 		t.Fatalf("expected recoverFromZeroHealthySlots to honor 10s startup grace period")
+	}
+}
+
+func TestHandleWarpSlotDiedCleansNodeDeletesAccountsAndDemotesEndpoint(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "warp_wg_account.json"), []byte(`{"id":"wg"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "warp_account.json"), []byte(`{"id":"masque"}`), 0o600)
+
+	eng := New()
+	eng.cfg = DefaultConfig()
+	eng.cfg.DataDir = dir
+	eng.mu.Lock()
+	eng.probedNodes = []scanner.ProbedNode{
+		{
+			Candidate:     catalog.Candidate{ID: "warp_awg:162.159.195.1:500", EntryIP: "162.159.195.1", Port: 500, Source: "warp_awg"},
+			ExitIP:        "162.159.195.1:500",
+			ExitCountryCC: "CF",
+		},
+		{
+			Candidate:     catalog.Candidate{ID: "1.2.3.4:443", EntryIP: "1.2.3.4", Port: 443, Source: "vpngate"},
+			ExitIP:        "1.2.3.4",
+			ExitCountryCC: "DE",
+		},
+	}
+	eng.mu.Unlock()
+
+	eng.handleWarpSlotDied("162.159.195.1:500", "warp_awg", "tunnel_closed")
+
+	if _, err := os.Stat(filepath.Join(dir, "warp_wg_account.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected warp_wg_account.json deleted on WARP death, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "warp_account.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected warp_account.json deleted on WARP death, err=%v", err)
+	}
+	eng.mu.RLock()
+	remaining := len(eng.probedNodes)
+	firstExit := eng.probedNodes[0].ExitIP
+	eng.mu.RUnlock()
+	if remaining != 1 || firstExit != "1.2.3.4" {
+		t.Fatalf("expected dead WARP node removed and VPNGate node retained, got rem=%d first=%q", remaining, firstExit)
+	}
+	failed := eng.failedWarpEndpointsCopy()
+	if len(failed) != 1 || failed[0] != "162.159.195.1:500" {
+		t.Fatalf("expected failed WARP endpoint recorded, got %v", failed)
+	}
+	if warpRegenBackoffSec(0) != 15 || warpRegenBackoffSec(1) != 45 || warpRegenBackoffSec(2) != 120 || warpRegenBackoffSec(3) != 600 {
+		t.Fatalf("unexpected warpRegenBackoffSec progression: %d %d %d %d",
+			warpRegenBackoffSec(0), warpRegenBackoffSec(1), warpRegenBackoffSec(2), warpRegenBackoffSec(3))
 	}
 }

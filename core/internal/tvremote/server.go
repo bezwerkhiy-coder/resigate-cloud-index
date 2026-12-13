@@ -53,6 +53,7 @@ func (s *Server) Start(port int) (string, error) {
 	mux.HandleFunc("/api/blockcheck", s.handleBlockCheck)
 	mux.HandleFunc("/api/rotate-identity", s.handleRotateIdentity)
 	mux.HandleFunc("/api/preset", s.handlePreset)
+	mux.HandleFunc("/api/youtube-mode", s.handleYouTubeMode)
 	mux.HandleFunc("/proxy.pac", s.handleProxyPAC)
 
 	ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", port))
@@ -258,9 +259,40 @@ func (s *Server) handlePreset(w http.ResponseWriter, r *http.Request) {
 		cfg.Routing.Mode = split.ModeSmartSplit
 		cfg.Routing.LoadBalanceMode = split.LoadBalanceBalanced
 		cfg.Routing.BypassRUDomains = true
-		cfg.Routing.YouTubeNoAds = true
 		cfg.Routing.BlockAds = true
 		cfg.Routing.PrivacyTelemetryShield = true
+	case "speed", "streaming":
+		cfg.KillSwitch = true
+		cfg.BlockQUIC = true
+		cfg.MultiHop = false
+		cfg.StrictMultiHop = false
+		cfg.StrictEncryptedDNS = false
+		cfg.GeoMatchedDNS = true
+		cfg.BlockWebRTCStun = false
+		cfg.BlockLocalProbes = false
+		cfg.AutoRotateMinutes = 0
+		cfg.StrictGoldExitOnly = false
+		cfg.TransportMasking = true
+		cfg.StealthTCPFingerprint = true
+		cfg.SanitizeProxyHeaders = true
+		cfg.DpiTlsRecordSplit = true
+		cfg.DpiCircularOrchestrator = true
+		cfg.DpiWssizeHandshake = true
+		cfg.DpiUdpBlobs = true
+		cfg.DPIDirectFastLane = false
+		cfg.DNSUseDHCPForDirect = true
+		cfg.SoftEtherMultiTCP = 4
+		cfg.SoftEtherUDPAccel = true
+		cfg.TunFastPathNAT = true
+		cfg.EnableWarpFastLayer = true
+		cfg.EnableCommunityAutoScan = true
+		cfg.AntiAIPadding = false
+		cfg.Routing.Mode = split.ModeSmartSplit
+		cfg.Routing.LoadBalanceMode = split.LoadBalanceAggressive
+		cfg.Routing.BypassRUDomains = true
+		cfg.Routing.BlockAds = true
+		cfg.Routing.PrivacyTelemetryShield = false
+		cfg.Routing.SmartTierRouting = true
 	default:
 		http.Error(w, "unsupported preset", http.StatusBadRequest)
 		return
@@ -272,6 +304,29 @@ func (s *Server) handlePreset(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "preset": req.Preset})
+}
+
+func (s *Server) handleYouTubeMode(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		NoAds bool `json:"noAds"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	cfg := s.eng.GetConfig()
+	cfg.Routing.YouTubeNoAds = req.NoAds
+	if err := s.eng.UpdateConfig(cfg); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "noAds": req.NoAds})
 }
 
 func (s *Server) handleBlacklist(w http.ResponseWriter, r *http.Request) {
@@ -411,6 +466,10 @@ const companionHTML = `<!doctype html>
       <button class="danger" onclick="post('/api/blacklist')">В ЧС и сменить</button>
       <button class="sec" onclick="post('/api/scan')">Найти узлы</button>
     </div>
+    <div class="row" style="margin-top:10px">
+      <button class="sec" id="yt4k" onclick="post('/api/youtube-mode',{noAds:false})">YouTube: 4K Макс.</button>
+      <button class="sec" id="ytnoads" onclick="post('/api/youtube-mode',{noAds:true})">YouTube: Без рекламы</button>
+    </div>
   </div>
   <div class="card">
     <div style="font-weight:700;margin-bottom:8px">Добавить правило домена</div>
@@ -438,7 +497,11 @@ async function addRule(){const v=document.getElementById('dom').value.trim();if(
 async function setCC(){const raw=document.getElementById('cc').value.trim();const list=raw?raw.split(',').map(s=>s.trim().toUpperCase()).filter(Boolean):[];await post('/api/countries',{allowed:list});}
 async function refresh(){
   const s=await (await fetch('/api/snapshot')).json();
-  document.getElementById('status').textContent=(s.statusText||'')+' • Шлюз '+(s.gatewayAddr||'')+' • Фейловеров: '+(s.totalFailovers||0);
+  const ytSpd=s.youtubeSpeedKbps>0?' ('+(s.youtubeSpeedKbps/1000).toFixed(1)+'М)':'';
+  const ytTxt=s.youtubeShadow?('YT Без рекламы'+ytSpd):('YT 4K'+ytSpd);
+  document.getElementById('status').textContent=(s.statusText||'')+' • '+ytTxt+' • Шлюз '+(s.gatewayAddr||'')+' • Фейловеров: '+(s.totalFailovers||0);
+  const b4k=document.getElementById('yt4k');const bna=document.getElementById('ytnoads');
+  if(b4k&&bna){const noAds=(s.youtubeStatus==='ad_free'||s.youtubeStatus==='hunting'||s.youtubeShadow);b4k.className=noAds?'sec':'';bna.className=noAds?'':'sec';}
   const el=document.getElementById('slots');
   el.innerHTML=(s.slots||[]).map(sl=>{
     const cls=sl.tier==='GOLD'?'gold':(sl.tier==='FAST'?'fast':'silver');

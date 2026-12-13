@@ -40,14 +40,24 @@ func TestVlessParseAndIsSupported(t *testing.T) {
 		t.Fatalf("expected non-vision REALITY to be supported")
 	}
 
-	// 2. Vision flow -> cleanly rejected by IsSupported()
+	// 2. Vision flow (xtls-rprx-vision / vision-udp443) + httpupgrade -> supported; unknown flows rejected
 	u2 := "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443?security=reality&type=tcp&flow=xtls-rprx-vision&sni=www.microsoft.com&pbk=" + pbk + "#Vision"
 	c2, err := ParseVlessURI(u2)
 	if err != nil {
 		t.Fatalf("ParseVlessURI vision: %v", err)
 	}
-	if c2.IsSupported() {
-		t.Fatalf("expected xtls-rprx-vision to return IsSupported()=false")
+	if !c2.IsSupported() {
+		t.Fatalf("expected xtls-rprx-vision on tcp+reality to be supported")
+	}
+
+	uBadFlow := "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443?security=reality&type=tcp&flow=xtls-rprx-direct&sni=www.microsoft.com&pbk=" + pbk + "#Legacy"
+	if cBad, err := ParseVlessURI(uBadFlow); err != nil || cBad.IsSupported() {
+		t.Fatalf("expected unsupported legacy flow to return IsSupported()=false")
+	}
+
+	uHU := "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&type=httpupgrade&path=/hu&sni=example.com#HU"
+	if cHU, err := ParseVlessURI(uHU); err != nil || !cHU.IsSupported() {
+		t.Fatalf("expected httpupgrade to be supported: err=%v", err)
 	}
 
 	// 3. gRPC serviceName -> supported

@@ -23,6 +23,9 @@ import (
 // DefaultCommunityFeedURLs lists live-verified public VLESS & Hysteria2 community sources
 // ordered by signal-to-noise ratio (pre-verified / filtered pools first, high-volume backups last).
 var DefaultCommunityFeedURLs = []string{
+	"https://warp-gen.cyb-portal.org/CP-020",
+	"https://warp-gen.cyb-portal.org/CP-012",
+	"https://warp-gen.cyb-portal.org/CP-024",
 	"https://raw.githubusercontent.com/Au1rxx/free-vpn-subscriptions/main/output/v2ray-base64.txt",
 	"https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/hysteria2.txt",
 	"https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/vless.txt",
@@ -38,6 +41,8 @@ var DefaultCommunityFeedURLs = []string{
 
 // DefaultRUWhitelistFeedURLs lists specialized Russian mobile/CIDR whitelist bypass VLESS/HY2 feeds.
 var DefaultRUWhitelistFeedURLs = []string{
+	"https://warp-gen.cyb-portal.org/CP-007",
+	"https://warp-gen.cyb-portal.org/CP-042",
 	"https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
 	"https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-all.txt",
 }

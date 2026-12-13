@@ -1,14 +1,19 @@
 package pool
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"net"
+	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"resigate/core/internal/catalog"
 	"resigate/core/internal/scanner"
+	"resigate/core/internal/split"
 )
 
 func TestAddLiveCandidateReservesDistinctSlots(t *testing.T) {
@@ -485,5 +490,133 @@ func TestShouldProtectFastSlotFromResidentialAndBatchSize(t *testing.T) {
 	// A genuinely fast, responsive GOLD (5500 kbps, 110 ms) MAY replace a degraded slow high-ping FAST (900 kbps, 320 ms).
 	if shouldProtectFastSlotFromResidential(true, 2, 3, 6, 900, 320, 5500, 110, false) {
 		t.Fatal("expected slow high-ping FAST slot eligible for replacement by faster low-ping GOLD")
+	}
+}
+
+type mockTestSlot struct {
+	id     uint64
+	ep     string
+	kind   string
+	badge  string
+	alive  atomic.Bool
+	doneCh chan struct{}
+}
+
+func newMockTestSlot(id uint64, ep, kind, badge string) *mockTestSlot {
+	m := &mockTestSlot{id: id, ep: ep, kind: kind, badge: badge, doneCh: make(chan struct{})}
+	m.alive.Store(true)
+	return m
+}
+
+func (m *mockTestSlot) ID() uint64                                                { return m.id }
+func (m *mockTestSlot) DialContext(context.Context, string, string) (net.Conn, error) { return nil, errors.New("mock") }
+func (m *mockTestSlot) LookupHost(context.Context, string) ([]string, error)     { return nil, nil }
+func (m *mockTestSlot) LookupIPv4Cached(string) ([4]byte, bool)                  { return [4]byte{}, false }
+func (m *mockTestSlot) ProbeHealth(context.Context, []netip.Addr) (int, error)   { return 40, nil }
+func (m *mockTestSlot) MTU() int                                                  { return 1280 }
+func (m *mockTestSlot) ProtocolBadge() string                                     { return m.badge }
+func (m *mockTestSlot) TransportKind() string                                     { return m.kind }
+func (m *mockTestSlot) Endpoint() string                                          { return m.ep }
+func (m *mockTestSlot) Stats() (uint64, uint64)                                   { return 0, 0 }
+func (m *mockTestSlot) Alive() bool                                               { return m.alive.Load() }
+func (m *mockTestSlot) Done() <-chan struct{}                                     { return m.doneCh }
+func (m *mockTestSlot) Close() error {
+	if m.alive.Swap(false) {
+		close(m.doneCh)
+	}
+	return nil
+}
+
+func TestPoolWarpDeathCallbackAndYouTube4KVsNoAdsModes(t *testing.T) {
+	diedCh := make(chan string, 4)
+	p := New(Config{
+		MaxSlots:         4,
+		Blacklist:        catalog.NewBlacklist(""),
+		SmartTierRouting: true,
+		DeviceProfile:    "tv",
+		OnWarpSlotDied: func(ep, kind, reason string) {
+			diedCh <- ep + "|" + kind + "|" + reason
+		},
+	})
+	defer p.Close()
+	p.SetSpeedPriority(true)
+
+	// Attach Slot 0 = GOLD 4 Mbps (non-ad-free JP), Slot 1 = WARP-AWG 25 Mbps (CF).
+	goldNode := scanner.ProbedNode{
+		Candidate:     catalog.Candidate{ID: "gold:1", EntryIP: "198.51.100.1", Port: 443, Proto: "tcp"},
+		ExitIP:        "198.51.100.1",
+		ExitCountryCC: "JP",
+		SpeedKbps:     4000,
+		TargetPingMs:  90,
+		Reputation:    scanner.ReputationReport{Tier: "GOLD", CleanCount: 5},
+	}
+	warpNode := scanner.ProbedNode{
+		Candidate:     catalog.Candidate{ID: "warp_awg:162.159.195.1:500", EntryIP: "162.159.195.1", Port: 500, Proto: "WARP-AWG", Source: "warp_awg"},
+		ExitIP:        "162.159.195.1:500",
+		ExitCountryCC: "CF",
+		SpeedKbps:     25000,
+		TargetPingMs:  45,
+		Reputation:    scanner.ReputationReport{Tier: "FAST", FunctionalOK: true},
+	}
+	goldTun := newMockTestSlot(1, "198.51.100.1:443", "openvpn", "se")
+	warpTun := newMockTestSlot(2, "162.159.195.1:500", "warp_awg", "WARP-AWG")
+	if !p.AttachExternalSlot(goldNode, goldTun, true) {
+		t.Fatal("failed to attach mock GOLD slot")
+	}
+	if !p.AttachExternalSlot(warpNode, warpTun, true) {
+		t.Fatal("failed to attach mock WARP-AWG slot")
+	}
+	if !p.HasAnyWarpSlot() {
+		t.Fatal("expected HasAnyWarpSlot=true")
+	}
+
+	// Simulate an early slow sticky YT pin on slot 0 (GOLD 4 Mbps), then verify 4K mode upgrades to WARP-AWG (25 Mbps)!
+	p.SetYouTubeNoAds(false)
+	p.mu.Lock()
+	p.youtubeSlotIdx = 0
+	p.mu.Unlock()
+	order4k := p.OrderedSlotsForClass("googlevideo.com", split.ClassVideoStream, split.LoadBalanceAggressive)
+	if len(order4k) < 2 || order4k[0] != 1 {
+		t.Fatalf("expected 4K mode to promote WARP-AWG slot 1 (25 Mbps) over GOLD slot 0 (4 Mbps), got %v", order4k)
+	}
+
+	// Attach a 4.5 Mbps ad-free Shadow YouTube slot and switch to explicit No-Ads mode:
+	// TV must keep the ad-free Shadow slot #99 at front even with 25 Mbps WARP-AWG in pool!
+	shNode := scanner.ProbedNode{
+		Candidate:     catalog.Candidate{ID: "yt-kg", EntryIP: "203.0.113.55", Port: 443, Proto: "tcp"},
+		ExitIP:        "203.0.113.55",
+		ExitCountryCC: "KG",
+		SpeedKbps:     4500,
+		TargetPingMs:  140,
+		AdFreeYT:      true,
+		Reputation:    scanner.ReputationReport{Tier: "SILVER", CleanCount: 4},
+	}
+	shTun := newMockTestSlot(3, "203.0.113.55:443", "openvpn", "se")
+	if !p.AdoptYouTubeTunnel(shNode, shTun) {
+		t.Fatal("failed to adopt mock ad-free shadow tunnel")
+	}
+	p.SetYouTubeNoAds(true)
+	orderNoAds := p.OrderedSlotsForClass("googlevideo.com", split.ClassVideoStream, split.LoadBalanceAggressive)
+	if len(orderNoAds) == 0 || orderNoAds[0] != ShadowSlotIndex {
+		t.Fatalf("expected TV No-Ads mode to keep 4.5 Mbps ad-free shadow #99 at front over 25 Mbps WARP, got %v", orderNoAds)
+	}
+
+	// Switch back to 4K mode via ResetYouTubePin(false): Shadow #99 must NOT be returned even before ClearShadowYouTube!
+	p.SetYouTubeNoAds(false)
+	p.ClearShadowYouTube()
+	if idx, ok := p.ResetYouTubePin(false); !ok || idx != 1 {
+		t.Fatalf("expected ResetYouTubePin(false) to pick WARP-AWG slot 1, got idx=%d ok=%v", idx, ok)
+	}
+
+	// Simulate WARP death and verify OnWarpSlotDied callback fires once.
+	warpTun.alive.Store(false)
+	p.checkAndHealSlots()
+	select {
+	case ev := <-diedCh:
+		if !strings.Contains(ev, "162.159.195.1:500|warp_awg|tunnel_closed") {
+			t.Fatalf("unexpected WARP death event: %q", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnWarpSlotDied callback")
 	}
 }

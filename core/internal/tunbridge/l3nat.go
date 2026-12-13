@@ -144,6 +144,46 @@ func RewriteIPv4L4InPlace(pkt []byte, newSrc [4]byte, newSport uint16, newDst [4
 	return true
 }
 
+// BuildIPv4TCPRST constructs a valid 40-byte IPv4+TCP RST (or RST|ACK) packet for immediate
+// kernel socket unblocking when an upstream L3 NAT flow enters a silent blackhole.
+func BuildIPv4TCPRST(srcIP [4]byte, srcPort uint16, dstIP [4]byte, dstPort uint16, seq, ack uint32, ackFlag bool) []byte {
+	pkt := make([]byte, 40)
+	pkt[0] = 0x45
+	binary.BigEndian.PutUint16(pkt[2:4], 40)
+	pkt[8] = 64 // TTL
+	pkt[9] = 6  // TCP
+	copy(pkt[12:16], srcIP[:])
+	copy(pkt[16:20], dstIP[:])
+	binary.BigEndian.PutUint16(pkt[10:12], ipv4Checksum(pkt[:20]))
+
+	l4 := pkt[20:40]
+	binary.BigEndian.PutUint16(l4[0:2], srcPort)
+	binary.BigEndian.PutUint16(l4[2:4], dstPort)
+	binary.BigEndian.PutUint32(l4[4:8], seq)
+	if ackFlag {
+		binary.BigEndian.PutUint32(l4[8:12], ack)
+		l4[13] = 0x14 // RST | ACK
+	} else {
+		l4[13] = 0x04 // RST
+	}
+	l4[12] = 5 << 4 // 20-byte TCP header
+	binary.BigEndian.PutUint16(l4[16:18], transportChecksumV4(srcIP, dstIP, 6, l4))
+	return pkt
+}
+
+// ResetPacket returns a synthetic server->client IPv4 TCP RST (or RST|ACK for half-open SYNs)
+// matching RFC 5961 window expectations for terminating this NAT flow cleanly inside Android's kernel.
+func (e *L3NatEntry) ResetPacket() []byte {
+	if e.synOnly {
+		return BuildIPv4TCPRST(e.OrigDstIP, e.OrigDstPort, e.OrigSrcIP, e.OrigSrcPort, 0, e.origClientSeq+1, true)
+	}
+	seq := e.lastClientAck
+	if seq == 0 {
+		seq = e.lastServerSeq
+	}
+	return BuildIPv4TCPRST(e.OrigDstIP, e.OrigDstPort, e.OrigSrcIP, e.OrigSrcPort, seq, 0, false)
+}
+
 type l3OutKey struct {
 	srcIP   [4]byte
 	srcPort uint16
@@ -160,19 +200,31 @@ type l3InKey struct {
 
 // L3NatEntry describes an active direct kernel-TCP <-> VPN raw-IPv4 flow bypassing both gVisor stacks.
 type L3NatEntry struct {
-	OrigSrcIP    [4]byte
-	OrigSrcPort  uint16
-	OrigDstIP    [4]byte
-	OrigDstPort  uint16
-	RealDstIP    [4]byte
-	TunLocalIP   [4]byte
-	NatPort      uint16
-	MaxMSS       uint16
-	SlotIdx      int
-	TunnelID     uint64
-	TrafficClass int // split.TrafficClass stored as int to avoid circular/heavy deps
-	lastActive   time.Time
-	closing      bool
+	OrigSrcIP     [4]byte
+	OrigSrcPort   uint16
+	OrigDstIP     [4]byte
+	OrigDstPort   uint16
+	RealDstIP     [4]byte
+	TunLocalIP    [4]byte
+	NatPort       uint16
+	MaxMSS        uint16
+	SlotIdx       int
+	TunnelID      uint64
+	TrafficClass  int // split.TrafficClass stored as int to avoid circular/heavy deps
+	lastActive    time.Time
+	lastTxAt      time.Time
+	lastRxAt      time.Time
+	txPktsSinceRx uint32
+	origClientSeq uint32
+	lastClientAck uint32
+	lastServerSeq uint32
+	synOnly       bool
+	closing       bool
+}
+
+// IsSynOnly reports whether the flow has not yet received any inbound packet from the server.
+func (e *L3NatEntry) IsSynOnly() bool {
+	return e.synOnly
 }
 
 // L3NatTable maintains bounded bidirectional IPv4 TCP NAT mappings.
@@ -200,13 +252,26 @@ func (t *L3NatTable) SetOnRemove(fn func(L3NatEntry)) {
 }
 
 func (t *L3NatTable) LookupOutbound(key l3OutKey, isFinOrRst bool) (L3NatEntry, bool) {
+	return t.LookupOutboundPkt(key, isFinOrRst, false, false, 0)
+}
+
+// LookupOutboundPkt updates flow activity and silent-blackhole TX counters for an outbound TCP packet.
+func (t *L3NatTable) LookupOutboundPkt(key l3OutKey, isFinOrRst, isSynOnly, hasPayload bool, clientAck uint32) (L3NatEntry, bool) {
 	t.mu.Lock()
 	e, ok := t.outbound[key]
 	if !ok {
 		t.mu.Unlock()
 		return L3NatEntry{}, false
 	}
-	e.lastActive = time.Now()
+	now := time.Now()
+	e.lastActive = now
+	e.lastTxAt = now
+	if clientAck != 0 {
+		e.lastClientAck = clientAck
+	}
+	if hasPayload || isSynOnly {
+		e.txPktsSinceRx++
+	}
 	if isFinOrRst {
 		e.closing = true
 	}
@@ -220,6 +285,11 @@ func (t *L3NatTable) Insert(origSrc [4]byte, origSport uint16, origDst [4]byte, 
 }
 
 func (t *L3NatTable) InsertWithClass(origSrc [4]byte, origSport uint16, origDst [4]byte, origDport uint16, realDst [4]byte, tunLocal [4]byte, maxMSS uint16, slotIdx int, tunnelID uint64, trafficClass int) (L3NatEntry, bool) {
+	return t.InsertWithClassSeq(origSrc, origSport, origDst, origDport, realDst, tunLocal, maxMSS, slotIdx, tunnelID, trafficClass, 0)
+}
+
+// InsertWithClassSeq inserts a new NAT mapping while recording the initial client SYN sequence number.
+func (t *L3NatTable) InsertWithClassSeq(origSrc [4]byte, origSport uint16, origDst [4]byte, origDport uint16, realDst [4]byte, tunLocal [4]byte, maxMSS uint16, slotIdx int, tunnelID uint64, trafficClass int, clientSeq uint32) (L3NatEntry, bool) {
 	var evicted []L3NatEntry
 	var cb func(L3NatEntry)
 
@@ -270,18 +340,23 @@ func (t *L3NatTable) InsertWithClass(origSrc [4]byte, origSport uint16, origDst 
 		maxMSS = 1340
 	}
 	entry := &L3NatEntry{
-		OrigSrcIP:    origSrc,
-		OrigSrcPort:  origSport,
-		OrigDstIP:    origDst,
-		OrigDstPort:  origDport,
-		RealDstIP:    realDst,
-		TunLocalIP:   tunLocal,
-		NatPort:      natPort,
-		MaxMSS:       maxMSS,
-		SlotIdx:      slotIdx,
-		TunnelID:     tunnelID,
-		TrafficClass: trafficClass,
-		lastActive:   now,
+		OrigSrcIP:     origSrc,
+		OrigSrcPort:   origSport,
+		OrigDstIP:     origDst,
+		OrigDstPort:   origDport,
+		RealDstIP:     realDst,
+		TunLocalIP:    tunLocal,
+		NatPort:       natPort,
+		MaxMSS:        maxMSS,
+		SlotIdx:       slotIdx,
+		TunnelID:      tunnelID,
+		TrafficClass:  trafficClass,
+		lastActive:    now,
+		lastTxAt:      now,
+		lastRxAt:      now,
+		txPktsSinceRx: 1,
+		origClientSeq: clientSeq,
+		synOnly:       true,
 	}
 	t.outbound[okKey] = entry
 	t.inbound[ik] = okKey
@@ -321,7 +396,21 @@ func (t *L3NatTable) TryRewriteInboundTCP(tunnelID uint64, pkt []byte) bool {
 		t.mu.Unlock()
 		return false
 	}
-	e.lastActive = time.Now()
+	now := time.Now()
+	e.lastActive = now
+	e.lastRxAt = now
+	e.txPktsSinceRx = 0
+	e.synOnly = false
+	doff := int(pkt[ihl+12]>>4) * 4
+	totalLen := int(binary.BigEndian.Uint16(pkt[2:4]))
+	if doff >= 20 && totalLen >= ihl+doff {
+		srvSeq := binary.BigEndian.Uint32(pkt[ihl+4 : ihl+8])
+		advance := uint32(totalLen - (ihl + doff))
+		if pkt[ihl+13]&0x03 != 0 { // SYN or FIN consumes 1 sequence byte
+			advance++
+		}
+		e.lastServerSeq = srvSeq + advance
+	}
 	if isFinRst {
 		e.closing = true
 	}
@@ -365,6 +454,50 @@ func (t *L3NatTable) PruneExpired() {
 	removed := t.pruneLocked(time.Now(), nil)
 	t.mu.Unlock()
 	notifyRemovedNAT(cb, removed)
+}
+
+// PopStalledFlows atomically extracts and removes flows suffering either a SYN blackhole or
+// repeated outbound data segments without any inbound response within the configured timeouts.
+func (t *L3NatTable) PopStalledFlows(now time.Time, synTimeout, dataTimeout time.Duration) []L3NatEntry {
+	var stalled []L3NatEntry
+	t.mu.Lock()
+	cb := t.onRemove
+	for k, e := range t.outbound {
+		if e.closing {
+			continue
+		}
+		if now.Sub(e.lastTxAt) > 15*time.Second {
+			continue
+		}
+		idleRx := now.Sub(e.lastRxAt)
+		isSynStall := e.synOnly && e.txPktsSinceRx >= 2 && idleRx >= synTimeout
+		isDataStall := !e.synOnly && e.txPktsSinceRx >= 3 && idleRx >= dataTimeout
+		if isSynStall || isDataStall {
+			stalled = append(stalled, *e)
+			delete(t.inbound, l3InKey{e.TunnelID, e.NatPort, e.RealDstIP, e.OrigDstPort})
+			delete(t.outbound, k)
+		}
+	}
+	t.mu.Unlock()
+	notifyRemovedNAT(cb, stalled)
+	return stalled
+}
+
+// FlushSlotFlows removes and returns all active NAT flows bound to slotIdx so callers can inject TCP RSTs.
+func (t *L3NatTable) FlushSlotFlows(slotIdx int) []L3NatEntry {
+	var removed []L3NatEntry
+	t.mu.Lock()
+	cb := t.onRemove
+	for k, e := range t.outbound {
+		if e.SlotIdx == slotIdx {
+			removed = append(removed, *e)
+			delete(t.inbound, l3InKey{e.TunnelID, e.NatPort, e.RealDstIP, e.OrigDstPort})
+			delete(t.outbound, k)
+		}
+	}
+	t.mu.Unlock()
+	notifyRemovedNAT(cb, removed)
+	return removed
 }
 
 func (t *L3NatTable) Clear() {

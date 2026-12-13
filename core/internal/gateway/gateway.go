@@ -1089,8 +1089,8 @@ func pipeBidirectionalWithPool(ctx context.Context, client net.Conn, clientReade
 	return rxN.Load(), txN.Load(), nil
 }
 
-// pipeBidirectionalAdaptive runs per-class sized bidirectional relay while monitoring long-lived
-// streams (>3s) for mid-stream BULK/VIDEO promotion and video stall congestion reporting.
+// pipeBidirectionalAdaptive runs per-class sized bidirectional relay while monitoring active
+// streams for mid-stream BULK/VIDEO promotion, unidirectional TX-without-RX blackholes, and video collapse.
 func (g *Gateway) pipeBidirectionalAdaptive(
 	ctx context.Context,
 	client net.Conn,
@@ -1106,17 +1106,22 @@ func (g *Gateway) pipeBidirectionalAdaptive(
 	startedAt time.Time,
 ) (int64, int64, error) {
 	bufPool := relayPoolForClass(initialClass)
-	if usedSlot < 0 || g.pool == nil || g.classifier == nil ||
-		initialClass == split.ClassSocialBurst || initialClass == split.ClassVoiceGame || initialClass == split.ClassStrictClean {
+	if usedSlot < 0 || g.pool == nil {
 		return pipeBidirectionalWithPool(ctx, client, clientReader, upstream, bufPool, nil, nil)
 	}
+
+	canClassifyMid := g.classifier != nil &&
+		initialClass != split.ClassSocialBurst &&
+		initialClass != split.ClassVoiceGame &&
+		initialClass != split.ClassStrictClean
 
 	var liveRx, liveTx atomic.Int64
 	stopMon := make(chan struct{})
 	go func() {
-		tk := time.NewTicker(3 * time.Second)
+		tk := time.NewTicker(2 * time.Second)
 		defer tk.Stop()
-		var prevRx int64
+		var prevRx, prevTx int64
+		blackholeWindows := 0
 		lowVideoWindows := 0
 		for {
 			select {
@@ -1126,12 +1131,14 @@ func (g *Gateway) pipeBidirectionalAdaptive(
 				curRx := liveRx.Load()
 				curTx := liveTx.Load()
 				deltaRx := curRx - prevRx
+				deltaTx := curTx - prevTx
 				prevRx = curRx
+				prevTx = curTx
 				totalRx := uint64(curRx + initRx)
 				totalTx := uint64(curTx + initTx)
 
 				// 1. Mid-stream behavioral promotion for still-open unknown-CDN flows.
-				if !promotedBulk.Load() && (initialClass == split.ClassDefault || promotedVideo.Load()) {
+				if canClassifyMid && !promotedBulk.Load() && (initialClass == split.ClassDefault || promotedVideo.Load()) {
 					midCls := g.classifier.ClassifyMidStream(host, totalRx, totalTx, time.Since(startedAt))
 					if midCls == split.ClassBulkDownload && promotedBulk.CompareAndSwap(false, true) {
 						g.pool.MarkSlotBulk(usedSlot, true)
@@ -1142,18 +1149,33 @@ func (g *Gateway) pipeBidirectionalAdaptive(
 					}
 				}
 
-				// 2. Active video stall watchdog: if sustained video throughput collapses (<280 kbps
-				// across two 3s windows after initial playback), mark slot congested for 25s so the
-				// player's NEXT DASH/HLS segment seamlessly shifts to a faster sibling slot.
+				// 2. Active TX-without-RX blackhole detector (3 consecutive 2s windows = 6s freeze):
+				// aborts the hung socket pair immediately so the app retries cleanly on a healthy sibling slot.
+				if deltaTx > 0 && deltaRx == 0 {
+					blackholeWindows++
+					if blackholeWindows >= 3 {
+						go g.pool.RecordSlotStall(usedSlot, "gateway_blackhole")
+						now := time.Now()
+						_ = upstream.SetDeadline(now)
+						_ = client.SetDeadline(now)
+						return
+					}
+				} else if deltaRx > 0 {
+					blackholeWindows = 0
+				}
+
+				// 3. Active video stall watchdog: if sustained video throughput collapses (<350 kbps
+				// or 0 RX while transmitting across three 2s windows), mark slot congested and record stall.
 				if promotedVideo.Load() && totalRx >= 256*1024 {
-					windowKbps := (deltaRx * 8) / 3000
-					if windowKbps > 0 && windowKbps < 280 {
+					windowKbps := (deltaRx * 8) / 2000
+					if (deltaRx > 0 && windowKbps < 350) || (deltaRx == 0 && deltaTx > 0) {
 						lowVideoWindows++
-						if lowVideoWindows >= 2 {
+						if lowVideoWindows >= 3 {
 							lowVideoWindows = 0
 							g.pool.RecordSlotCongestion(usedSlot, 25*time.Second)
+							go g.pool.RecordSlotStall(usedSlot, "video_collapse")
 						}
-					} else {
+					} else if deltaRx > 0 {
 						lowVideoWindows = 0
 					}
 				}

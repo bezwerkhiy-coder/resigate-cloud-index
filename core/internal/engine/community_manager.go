@@ -270,10 +270,10 @@ func (e *Engine) runSingleCommunitySweep(ctx context.Context, cfg Config, wantPu
 			url       string
 			whitelist bool
 		}, 0, 10)
-		// Top 6 highest-yield feeds (pre-verified sing-box + HY2 + RU VLESS)
-		limit := 6
+		// Top 8 highest-yield feeds (CP-020/012/024 + sing-box + HY2 + RU VLESS)
+		limit := 8
 		if cfg.LowRAMMode || effProf == "cellular" {
-			limit = 4
+			limit = 5
 		}
 		for i := 0; i < len(catalog.DefaultCommunityFeedURLs) && i < limit; i++ {
 			feedURLs = append(feedURLs, struct {
@@ -315,8 +315,11 @@ func (e *Engine) runSingleCommunitySweep(ctx context.Context, cfg Config, wantPu
 				if err != nil || len(body) == 0 {
 					return
 				}
-				srcName := "community"
-				if wl {
+				srcName := catalog.SanitizeSubscriptionHost(u)
+				if idxSlash := strings.LastIndex(u, "/"); idxSlash >= 0 && idxSlash+1 < len(u) {
+					srcName = srcName + "/" + u[idxSlash+1:]
+				}
+				if wl && srcName == "" {
 					srcName = "ru_whitelist"
 				}
 				parsed, rawCnt := catalog.ParseSubscriptionPayload(body, srcName, false, wl)
@@ -366,6 +369,10 @@ func (e *Engine) runSingleCommunitySweep(ctx context.Context, cfg Config, wantPu
 		maxAlive = 10
 	}
 
+	e.netProbeMu.RLock()
+	preferTCP := e.lastNetProbe.PreferSoftEtherTCP
+	e.netProbeMu.RUnlock()
+
 	e.addLog("INFO", "community", fmt.Sprintf("Тихий фоновый скан VLESS/HY2: %d кандидатов (воркеров=%d, лимит=%d)",
 		min(len(allCands), maxProbes), conc, maxAlive))
 
@@ -380,6 +387,7 @@ func (e *Engine) runSingleCommunitySweep(ctx context.Context, cfg Config, wantPu
 		MaxProbes:         maxProbes,
 		Concurrency:       conc,
 		SYNPacingPerSec:   synPace,
+		PreferTCP:         preferTCP,
 		ShouldPause:       shouldPause,
 		OnVerified: func(node scanner.ProbedNode, liveSlot transport.TransportSlot) bool {
 			e.recordLiveProbedNode(cfg, node)
@@ -467,8 +475,8 @@ func (e *Engine) runSingleCommunitySweep(ctx context.Context, cfg Config, wantPu
 	e.subStatuses = subStatuses
 	e.communityMu.Unlock()
 
-	e.addLog("INFO", "community", fmt.Sprintf("Тихий скан VLESS/HY2 завершён: проверено %d (TCP/QUIC %d), живых %d, в пул %d",
-		stats.Probed, stats.TCPReachable, stats.Verified, stats.Adopted))
+	e.addLog("INFO", "community", fmt.Sprintf("Тихий скан VLESS/HY2 завершён: проверено %d (TCP/QUIC %d), живых %d, в пул %d (отсев: dial=%d 204=%d slow=%d dns=%d geo=%d)",
+		stats.Probed, stats.TCPReachable, stats.Verified, stats.Adopted, stats.FailDial, stats.Fail204, stats.FailSlow, stats.FailDNS, stats.FailGeo))
 }
 
 func hasTrustedUserCandidates(cands []catalog.ProxyCandidate) bool {
@@ -507,7 +515,7 @@ func (e *Engine) loadCommunityWarmCandidates(cfg Config) []catalog.ProxyCandidat
 	if len(uris) == 0 {
 		return nil
 	}
-	parsed, _ := catalog.FilterAndDedupeProxyURIs(uris, "community_cache", false, false)
+	parsed, _ := catalog.FilterAndDedupeProxyURIs(uris, "warm_cache", false, false)
 	for i := range parsed {
 		if trustedSet[parsed[i].URI] {
 			parsed[i].Trusted = true

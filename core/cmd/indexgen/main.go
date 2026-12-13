@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"resigate/core/internal/catalog"
@@ -22,7 +23,7 @@ func main() {
 	ttl := flag.Duration("ttl", 6*time.Hour, "index validity TTL")
 	maxNodes := flag.Int("max-nodes", 100, "maximum VPNGate nodes to include")
 	includeCommunity := flag.Bool("include-community", false, "also probe & include live verified VLESS/Hysteria2 community nodes")
-	maxCommunity := flag.Int("max-community", 25, "maximum verified VLESS/Hysteria2 community nodes to include")
+	maxCommunity := flag.Int("max-community", 40, "maximum verified VLESS/Hysteria2 community nodes to include")
 	probe := flag.Bool("probe", false, "run live TCP/tunnel probing before emitting index")
 	sample := flag.Bool("sample", false, "generate deterministic smoke-test sample index offline")
 	flag.Parse()
@@ -162,34 +163,77 @@ func main() {
 		}
 
 		if *includeCommunity && *maxCommunity > 0 {
-			commCtx, commCancel := context.WithTimeout(context.Background(), 75*time.Second)
+			commCtx, commCancel := context.WithTimeout(context.Background(), 110*time.Second)
 			defer commCancel()
-			var cands []catalog.ProxyCandidate
-			for i := 0; i < len(catalog.DefaultCommunityFeedURLs) && i < 6; i++ {
-				body, _, ferr := catalog.FetchSubscription(commCtx, catalog.DefaultCommunityFeedURLs[i], nil)
-				if ferr != nil || len(body) == 0 {
-					continue
-				}
-				parsed, _ := catalog.ParseSubscriptionPayload(body, "cloud_index", false, false)
-				cands = append(cands, parsed...)
+			type feedReq struct {
+				url string
+				wl  bool
+			}
+			var feeds []feedReq
+			for _, u := range catalog.DefaultCommunityFeedURLs {
+				feeds = append(feeds, feedReq{u, false})
 			}
 			for _, u := range catalog.DefaultRUWhitelistFeedURLs {
-				body, _, ferr := catalog.FetchSubscription(commCtx, u, nil)
-				if ferr != nil || len(body) == 0 {
-					continue
+				feeds = append(feeds, feedReq{u, true})
+			}
+
+			type feedRes struct {
+				cands []catalog.ProxyCandidate
+			}
+			resCh := make(chan feedRes, len(feeds))
+			var fwg sync.WaitGroup
+			sem := make(chan struct{}, 4)
+			for _, f := range feeds {
+				fwg.Add(1)
+				go func(req feedReq) {
+					defer fwg.Done()
+					select {
+					case sem <- struct{}{}:
+						defer func() { <-sem }()
+					case <-commCtx.Done():
+						return
+					}
+					fCtx, fCancel := context.WithTimeout(commCtx, 8*time.Second)
+					body, _, ferr := catalog.FetchSubscription(fCtx, req.url, nil)
+					fCancel()
+					if ferr != nil || len(body) == 0 {
+						return
+					}
+					parsed, _ := catalog.ParseSubscriptionPayload(body, req.url, false, req.wl)
+					resCh <- feedRes{cands: parsed}
+				}(f)
+			}
+			go func() {
+				fwg.Wait()
+				close(resCh)
+			}()
+
+			var cands []catalog.ProxyCandidate
+			seen := make(map[string]struct{}, 1024)
+			for fr := range resCh {
+				for _, c := range fr.cands {
+					k := c.DedupKey
+					if k == "" {
+						k = c.URI
+					}
+					if _, dup := seen[k]; dup {
+						continue
+					}
+					seen[k] = struct{}{}
+					cands = append(cands, c)
 				}
-				parsed, _ := catalog.ParseSubscriptionPayload(body, "cloud_index", false, true)
-				cands = append(cands, parsed...)
 			}
 			if len(cands) > 0 {
 				verified, stats := scanner.RunCommunityScan(commCtx, scanner.CommunityScanConfig{
 					Candidates:        cands,
 					ExcludedCountries: opts.ExcludedCountries,
 					MaxAlive:          *maxCommunity,
-					MaxProbes:         200,
+					MaxProbes:         320,
 					Concurrency:       16,
 				}, nil)
-				fmt.Printf("community probe: probed=%d reachable=%d verified=%d\n", stats.Probed, stats.TCPReachable, stats.Verified)
+				fmt.Printf("community probe: cands=%d probed=%d reachable=%d verified=%d (failDial=%d fail204=%d failSlow=%d failDNS=%d failGeo=%d)\n",
+					len(cands), stats.Probed, stats.TCPReachable, stats.Verified,
+					stats.FailDial, stats.Fail204, stats.FailSlow, stats.FailDNS, stats.FailGeo)
 				for _, n := range verified {
 					tk := "vless_xhttp"
 					if n.Candidate.Proto == "HY2" || n.Candidate.Proto == "HY2-OBFS" {

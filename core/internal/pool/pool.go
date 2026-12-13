@@ -95,6 +95,9 @@ type slot struct {
 	liveProbeCount     atomic.Int32
 	liveSpeedKbps      atomic.Int32
 	congestedUntilUnix atomic.Int64
+	stallWindowStart   atomic.Int64
+	stallCount         atomic.Int32
+	stallProbing       atomic.Bool
 	activeStreams      atomic.Int64
 	hasActiveBulk      atomic.Bool
 	bulkFlows          atomic.Int32
@@ -123,9 +126,10 @@ type Pool struct {
 	onLog         func(level, component, msg string)
 	onSlotProxy   func(ln net.Listener, slotIdx int)
 	onSlotOutcome func(cand catalog.Candidate, exitIP string, ok bool, latencyMs, speedKbps int)
-	onSlotUptime  func(endpoint string, uptimeSecs uint64)
-	onSlotClosed  func(slotIdx int)
-	onZeroHealthy func()
+	onSlotUptime   func(endpoint string, uptimeSecs uint64)
+	onSlotClosed   func(slotIdx int)
+	onWarpSlotDied func(endpoint, transportKind, reason string)
+	onZeroHealthy  func()
 	lastZeroFire  atomic.Int64
 
 	stickyMu               sync.Mutex
@@ -146,6 +150,7 @@ type Pool struct {
 	liveSpeedEWMA          atomic.Bool
 	preferUDPForVoiceGames atomic.Bool
 	deadPeerDetection      atomic.Bool
+	speedPriority          atomic.Bool
 	lastActivityUnix       atomic.Int64
 	multiHop               atomic.Bool
 	strictMultiHop         atomic.Bool
@@ -159,6 +164,7 @@ type Pool struct {
 	wg     sync.WaitGroup
 
 	totalFailovers   atomic.Uint64
+	stallHealCount   atomic.Int64
 	retiredShadowTx  atomic.Uint64
 	retiredShadowRx  atomic.Uint64
 	totalVideoFlows  atomic.Int32
@@ -181,9 +187,10 @@ type Config struct {
 	OnLog            func(level, component, msg string)
 	OnSlotProxy   func(ln net.Listener, slotIdx int)
 	OnSlotOutcome func(cand catalog.Candidate, exitIP string, ok bool, latencyMs, speedKbps int)
-	OnSlotUptime  func(endpoint string, uptimeSecs uint64)
-	OnSlotClosed  func(slotIdx int)
-	OnZeroHealthy func()
+	OnSlotUptime   func(endpoint string, uptimeSecs uint64)
+	OnSlotClosed   func(slotIdx int)
+	OnWarpSlotDied func(endpoint, transportKind, reason string)
+	OnZeroHealthy  func()
 }
 
 // New creates a new multi-slot residential tunnel pool.
@@ -219,6 +226,7 @@ func New(cfg Config) *Pool {
 		onSlotOutcome:  cfg.OnSlotOutcome,
 		onSlotUptime:   cfg.OnSlotUptime,
 		onSlotClosed:   cfg.OnSlotClosed,
+		onWarpSlotDied: cfg.OnWarpSlotDied,
 		onZeroHealthy:  cfg.OnZeroHealthy,
 		ctx:            ctx,
 		cancel:         cancel,
@@ -360,6 +368,151 @@ func (p *Pool) healthyCountApprox() int {
 // SetYouTubeNoAds toggles regional ad-free routing preference for YouTube hosts.
 func (p *Pool) SetYouTubeNoAds(enabled bool) {
 	p.youtubeNoAds.Store(enabled)
+}
+
+// SetSpeedPriority toggles bandwidth-first candidate sorting and fast-slot promotion
+// (used by "Максимум скорости" / aggressive load balancing for 1440p/4K streaming).
+func (p *Pool) SetSpeedPriority(enabled bool) {
+	prev := p.speedPriority.Swap(enabled)
+	if prev == enabled {
+		return
+	}
+	p.mu.Lock()
+	if len(p.candidates) > 1 {
+		sortCandidatesForMode(p.candidates, enabled)
+	}
+	p.mu.Unlock()
+}
+
+// StallHealCount returns the total number of traffic-freeze incidents healed across the data plane.
+func (p *Pool) StallHealCount() int {
+	if p == nil {
+		return 0
+	}
+	return int(p.stallHealCount.Load())
+}
+
+// HasTransportKind reports whether any active healthy slot currently uses the specified transport kind (e.g. "warp_masque").
+func (p *Pool) HasTransportKind(kind string) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.RLock()
+	target := p.maxSlots
+	if target > len(p.slots) {
+		target = len(p.slots)
+	}
+	slots := append([]*slot(nil), p.slots[:target]...)
+	p.mu.RUnlock()
+	for _, s := range slots {
+		s.mu.RLock()
+		match := s.healthy && s.tun != nil && s.tun.Alive() && strings.EqualFold(s.tun.TransportKind(), kind)
+		s.mu.RUnlock()
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+// HasAnyWarpSlot reports whether the pool currently has any healthy WARP slot ("warp_awg" or "warp_masque").
+func (p *Pool) HasAnyWarpSlot() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.RLock()
+	target := p.maxSlots
+	if target > len(p.slots) {
+		target = len(p.slots)
+	}
+	ok := p.hasAnyWarpSlotLocked(target)
+	p.mu.RUnlock()
+	return ok
+}
+
+func (p *Pool) hasAnyWarpSlotLocked(target int) bool {
+	if target > len(p.slots) {
+		target = len(p.slots)
+	}
+	for i := 0; i < target; i++ {
+		s := p.slots[i]
+		s.mu.RLock()
+		match := s.healthy && s.tun != nil && s.tun.Alive() && isWarpTransportKind(s.tun.TransportKind())
+		s.mu.RUnlock()
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+// HasEndpoint reports whether any healthy or connecting slot is already bound to endpoint.
+func (p *Pool) HasEndpoint(ep string) bool {
+	if p == nil || strings.TrimSpace(ep) == "" {
+		return false
+	}
+	p.mu.RLock()
+	used := p.usedEndpoints[ep]
+	p.mu.RUnlock()
+	return used
+}
+
+// SelectSlotByExitOrEndpoint switches primaryIdx to an already-healthy slot matching ExitIP or Endpoint.
+func (p *Pool) SelectSlotByExitOrEndpoint(exitOrEP string) bool {
+	if p == nil || strings.TrimSpace(exitOrEP) == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	target := p.maxSlots
+	if target > len(p.slots) {
+		target = len(p.slots)
+	}
+	for i := 0; i < target; i++ {
+		s := p.slots[i]
+		s.mu.RLock()
+		match := s.healthy && s.tun != nil && s.tun.Alive() && s.node != nil &&
+			(s.node.ExitIP == exitOrEP || s.node.Candidate.Endpoint() == exitOrEP || s.tun.Endpoint() == exitOrEP)
+		s.mu.RUnlock()
+		if match {
+			p.primaryIdx = i
+			p.logf("INFO", "основной слот переключён на уже активный слот %d (%s)", i+1, exitOrEP)
+			return true
+		}
+	}
+	return false
+}
+
+// CloseCustomSlotsNotIn closes healthy/connecting slots whose Candidate.Source == sourceTag
+// and whose Endpoint is no longer present in keepEndpoints (e.g. removed custom URI or WG .conf).
+func (p *Pool) CloseCustomSlotsNotIn(sourceTag string, keepEndpoints map[string]bool) int {
+	if p == nil || strings.TrimSpace(sourceTag) == "" {
+		return 0
+	}
+	p.mu.Lock()
+	closed := 0
+	for _, s := range p.slots {
+		s.mu.RLock()
+		match := (s.healthy || s.connecting || s.tun != nil) && s.node != nil &&
+			strings.EqualFold(s.node.Candidate.Source, sourceTag)
+		var ep string
+		if match {
+			ep = s.node.Candidate.Endpoint()
+			if ep == "" && s.tun != nil {
+				ep = s.tun.Endpoint()
+			}
+		}
+		s.mu.RUnlock()
+		if match && !keepEndpoints[ep] {
+			p.closeSlotLocked(s)
+			closed++
+		}
+	}
+	p.mu.Unlock()
+	if closed > 0 {
+		p.ensureHealthyPrimary()
+	}
+	return closed
 }
 
 // SetFeatureFlags atomically updates live EWMA throughput tracking, UDP-first voice/game
@@ -746,15 +899,29 @@ func (p *Pool) SetCandidates(nodes []scanner.ProbedNode) {
 	}()
 }
 
+func isNonOVPNModularNode(n scanner.ProbedNode) bool {
+	if len(n.Candidate.OVPNRaw) > 0 || strings.TrimSpace(n.Candidate.OVPNBase64) != "" {
+		return false
+	}
+	if strings.TrimSpace(n.Candidate.ProxyURI) != "" {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(n.Candidate.Source)) {
+	case "warp_awg", "warp_masque", "custom_wg", "community", "subscription", "custom":
+		return true
+	}
+	return false
+}
+
 func (p *Pool) mergeCandidatesLocked(nodes []scanner.ProbedNode) {
 	byExit := make(map[string]scanner.ProbedNode, len(p.candidates)+len(nodes))
 	for _, n := range p.candidates {
-		if n.ExitIP != "" && !p.isBlacklisted(n) && !p.isDisallowedNode(n) {
+		if n.ExitIP != "" && !isNonOVPNModularNode(n) && !p.isBlacklisted(n) && !p.isDisallowedNode(n) {
 			byExit[n.ExitIP] = n
 		}
 	}
 	for _, n := range nodes {
-		if n.ExitIP == "" || p.isBlacklisted(n) || p.isDisallowedNode(n) {
+		if n.ExitIP == "" || isNonOVPNModularNode(n) || p.isBlacklisted(n) || p.isDisallowedNode(n) {
 			continue
 		}
 		if prev, exists := byExit[n.ExitIP]; !exists || tierScore(n.Reputation.Tier) >= tierScore(prev.Reputation.Tier) {
@@ -765,7 +932,7 @@ func (p *Pool) mergeCandidatesLocked(nodes []scanner.ProbedNode) {
 	for _, n := range byExit {
 		merged = append(merged, n)
 	}
-	sortCandidates(merged)
+	sortCandidatesForMode(merged, p.speedPriority.Load())
 	if len(merged) > 200 {
 		merged = merged[:200]
 	}
@@ -803,6 +970,44 @@ func desiredFastSlots(target int, smartTier bool) int {
 	return 1
 }
 
+func desiredFastSlotsForMode(target int, smartTier, speedPriority bool) int {
+	if !smartTier || target < 3 {
+		return 0
+	}
+	if !speedPriority {
+		return desiredFastSlots(target, true)
+	}
+	switch {
+	case target >= 7:
+		return 4
+	case target >= 4:
+		return 3
+	case target == 3:
+		return 2
+	default:
+		return 0
+	}
+}
+
+func maxFastSlotsForMode(target int, smartTier, speedPriority bool) int {
+	if smartTier && speedPriority && target >= 3 {
+		minClean := 1
+		if target >= 6 {
+			minClean = 2
+		}
+		m := target - minClean
+		if m < 1 {
+			m = 1
+		}
+		return m
+	}
+	m := target / 2
+	if m < 1 {
+		m = 1
+	}
+	return m
+}
+
 // shouldProtectFastSlotFromResidential guards snappy/high-speed FAST slots against eviction by
 // slow or high-RTT residential candidates and prevents transient speed-benchmark contention drops
 // from replacing European low-latency FAST pipes with distant >1000 ms nodes.
@@ -822,15 +1027,23 @@ func shouldProtectFastSlotFromResidential(smartTier bool, fastSlots, desiredFast
 	return false
 }
 
+func isWarpTransportKind(kind string) bool {
+	return strings.EqualFold(kind, "warp_masque") || strings.EqualFold(kind, "warp_awg")
+}
+
 func (p *Pool) adoptTunnel(node scanner.ProbedNode, tun transport.TransportSlot, allowUpgrade bool) bool {
 	if transport.IsNil(tun) || !tun.Alive() || p.ctx.Err() != nil || p.isBlacklisted(node) || p.isDisallowedNode(node) {
 		return false
 	}
 	epKey := node.Candidate.Endpoint()
 	isCommunityFast := strings.EqualFold(node.Candidate.Source, "community") && !node.Candidate.IsCustom
-	isWarpNode := strings.EqualFold(tun.TransportKind(), "warp_masque")
+	isWarpNode := isWarpTransportKind(tun.TransportKind())
 	isFastNode := (strings.EqualFold(node.Reputation.Tier, "FAST") && !node.Candidate.IsCustom) || isWarpNode || isCommunityFast
 	smartTier := p.smartTierRouting.Load()
+	speedPriority := p.speedPriority.Load()
+	isFastBronze := speedPriority && !node.Candidate.IsCustom && strings.EqualFold(node.Reputation.Tier, "BRONZE") &&
+		node.SpeedKbps >= 8000 && (node.TargetPingMs == 0 || node.TargetPingMs <= 220)
+	isSpeedMedia := isFastNode || isFastBronze
 
 	p.mu.Lock()
 	if p.ctx.Err() != nil || p.usedExitIPs[node.ExitIP] || (epKey != "" && p.usedEndpoints[epKey]) {
@@ -843,29 +1056,41 @@ func (p *Pool) adoptTunnel(node scanner.ProbedNode, tun transport.TransportSlot,
 		target = len(p.slots)
 	}
 
-	// Count current FAST vs clean residential slots so FAST nodes never crowd out GOLD/SILVER primary slots.
+	// Count current FAST/media vs clean residential slots so media nodes never crowd out the clean primary/backup slots.
 	fastSlots := 0
 	resSlots := 0
+	cleanResSlots := 0
+	hasLiveWarp := p.hasAnyWarpSlotLocked(target)
 	for i := 0; i < target; i++ {
 		s := p.slots[i]
 		s.mu.RLock()
 		if (s.healthy || s.connecting) && s.node != nil {
-			if strings.EqualFold(s.node.Reputation.Tier, "FAST") && !s.node.Candidate.IsCustom {
+			sTier := strings.ToUpper(strings.TrimSpace(s.node.Reputation.Tier))
+			isSlotFast := strings.EqualFold(sTier, "FAST") && !s.node.Candidate.IsCustom
+			if !isSlotFast && speedPriority && !s.node.Candidate.IsCustom && strings.EqualFold(sTier, "BRONZE") &&
+				s.node.SpeedKbps >= 8000 && (s.node.TargetPingMs == 0 || s.node.TargetPingMs <= 220) {
+				isSlotFast = true
+			}
+			if isSlotFast {
 				fastSlots++
 			} else {
 				resSlots++
+				if sTier == "GOLD" || sTier == "SILVER" || s.node.Candidate.IsCustom {
+					cleanResSlots++
+				}
 			}
 		}
 		s.mu.RUnlock()
 	}
-	maxFastSlots := target / 2
-	if maxFastSlots < 1 {
-		maxFastSlots = 1
+	maxFastSlots := maxFastSlotsForMode(target, smartTier, speedPriority)
+	minCleanSlots := 1
+	if target >= 6 {
+		minCleanSlots = 2
 	}
 
-	// 1. Prefer an empty, non-connecting slot (respecting FAST quota unless residential queue is empty).
+	// 1. Prefer an empty, non-connecting slot (respecting FAST/media quota unless residential queue is empty).
 	chosenSlot := -1
-	canTakeEmpty := !isFastNode || fastSlots < maxFastSlots || (resSlots == 0 && len(p.candidates) == 0)
+	canTakeEmpty := !isSpeedMedia || fastSlots < maxFastSlots || (resSlots == 0 && len(p.candidates) == 0)
 	if canTakeEmpty {
 		for i := 0; i < target; i++ {
 			s := p.slots[i]
@@ -880,11 +1105,12 @@ func (p *Pool) adoptTunnel(node scanner.ProbedNode, tun transport.TransportSlot,
 	}
 
 	// 2. If all slots are busy, only upgrade truly degraded/old slots with zero active streams (never disrupt live YouTube/downloads),
-	// or reserve the dedicated Speed/Media lane for high-bandwidth / low-RTT FAST relays when Smart Tier Routing is active.
+	// or reserve the dedicated Speed/Media lane for high-bandwidth / low-RTT FAST/BRONZE/WARP relays when Smart Tier Routing is active.
 	if chosenSlot < 0 && allowUpgrade {
 		newScore := tierScore(node.Reputation.Tier)
 		newQual := scanner.QualityCompositeScore(node)
-		needFastLane := isFastNode && smartTier && fastSlots < desiredFastSlots(target, smartTier) && resSlots >= 2
+		desiredFast := desiredFastSlotsForMode(target, smartTier, speedPriority)
+		needFastLane := isSpeedMedia && smartTier && fastSlots < desiredFast && (resSlots >= 2 || (speedPriority && resSlots >= 1))
 		worstIdx := -1
 		worstScore := 1 << 30
 		worstQual := 1 << 30
@@ -893,7 +1119,6 @@ func (p *Pool) adoptTunnel(node scanner.ProbedNode, tun transport.TransportSlot,
 		now := time.Now()
 		lowRam := p.lowRamMode.Load()
 		speedTestActive := p.speedTestRunning.Load()
-		desiredFast := desiredFastSlots(target, smartTier)
 		for i := 0; i < target; i++ {
 			s := p.slots[i]
 			s.mu.RLock()
@@ -908,18 +1133,20 @@ func (p *Pool) adoptTunnel(node scanner.ProbedNode, tun transport.TransportSlot,
 				if curPing <= 0 {
 					curPing = s.node.TargetPingMs
 				}
-				// Always allow replacing genuinely slow/high-RTT slots (<1800 kbps or >=600 ms) or filling
+				// Always allow replacing genuinely slow/high-RTT slots (<6000 kbps or >=220 ms on speed/lowRam) or filling
 				// an empty Speed/Media lane after 45s; apply the 10-minute stability guard on low-RAM TVs
-				// only to already-healthy fast low-latency slots.
+				// only to already-fast low-latency slots.
 				freshWindow := 45 * time.Second
-				if lowRam && curSpeed >= 2500 && curPing < 600 && !needFastLane {
+				if isWarpNode && !hasLiveWarp {
+					freshWindow = 0
+				} else if lowRam && curSpeed >= 6000 && curPing < 220 && !needFastLane {
 					freshWindow = 10 * time.Minute
 				}
 				freshOrBusy := (!s.connectedAt.IsZero() && now.Sub(s.connectedAt) < freshWindow) || s.activeStreams.Load() > 0
 				qualUpgrade := sc == newScore && newQual >= qual+300
-				if lowRam && curSpeed >= 2500 && curPing < 600 {
+				if lowRam && curSpeed >= 6000 && curPing < 220 {
 					// Avoid churning healthy high-bandwidth tunnels on low-RAM TVs unless a FAST pipe is >=2 Mbps faster.
-					qualUpgrade = isFastNode && sc == newScore && node.SpeedKbps >= curSpeed+2000
+					qualUpgrade = isSpeedMedia && sc == newScore && node.SpeedKbps >= curSpeed+2000
 				}
 				slowUpgrade := curSpeed > 0 && curSpeed < 1800 && node.SpeedKbps >= 3000 && sc <= newScore
 				slowPingUpgrade := curPing >= 600 && node.TargetPingMs > 0 && node.TargetPingMs*2 <= curPing && node.SpeedKbps >= 1800 && sc <= newScore
@@ -930,22 +1157,33 @@ func (p *Pool) adoptTunnel(node scanner.ProbedNode, tun transport.TransportSlot,
 					(sc == newScore && curSpeed < 1000 && node.SpeedKbps >= 2500))
 				// Protect low-ping / high-speed FAST Speed/Media lanes from slower or >1000 ms residential nodes
 				// and freeze FAST->residential evictions while a live speed benchmark is running.
-				if !isFastNode && sc == 1 && shouldProtectFastSlotFromResidential(
+				if !isSpeedMedia && sc == 1 && shouldProtectFastSlotFromResidential(
 					smartTier, fastSlots, desiredFast, resSlots, curSpeed, curPing, node.SpeedKbps, node.TargetPingMs, speedTestActive,
 				) {
 					canUpgrade = false
 				}
-				// Dedicated Speed/Media lane: on >=3-slot pools keep >=2 clean residential slots for strict sites
-				// while admitting genuinely fast (>=2.5 Mbps) or nearby low-RTT (<=160 ms vs >=240 ms) FAST/WARP/community relays.
+				// Dedicated Speed/Media lane: keep clean residential primary/backup slots for strict sites
+				// while admitting genuinely fast or low-RTT FAST/BRONZE/WARP/community relays.
 				if !canUpgrade && needFastLane && !freshOrBusy && i != p.primaryIdx {
+					preservesClean := sc < 3 || cleanResSlots > minCleanSlots
 					fasterPipe := node.SpeedKbps >= 2500 && (curSpeed <= 0 || node.SpeedKbps >= curSpeed+1000 || curSpeed*4 <= node.SpeedKbps*3)
 					closerPipe := node.SpeedKbps >= 2000 && node.TargetPingMs > 0 && node.TargetPingMs <= 160 && curPing >= 240
-					if fasterPipe || closerPipe {
+					if preservesClean && (fasterPipe || closerPipe) {
+						canUpgrade = true
+					}
+				}
+				// In Speed Priority mode, let genuinely fast (>=7 Mbps) or crisp low-RTT pipes replace slow non-primary slots
+				// (including slow GOLD slots above minCleanSlots) so 1440p/4K video never starves behind slow relays.
+				if !canUpgrade && speedPriority && isSpeedMedia && !freshOrBusy && i != p.primaryIdx {
+					preservesClean := sc < 3 || cleanResSlots > minCleanSlots
+					fastMediaUpgrade := node.SpeedKbps >= 7000 && (curSpeed < 3500 || node.SpeedKbps >= curSpeed*2)
+					nearMediaUpgrade := curPing >= 240 && node.TargetPingMs > 0 && node.TargetPingMs <= 160 && node.SpeedKbps >= 5000
+					if preservesClean && (fastMediaUpgrade || nearMediaUpgrade) {
 						canUpgrade = true
 					}
 				}
 				// High-speed WARP / verified community VLESS/HY2 can also upgrade slow BRONZE (when >=3 residential slots exist)
-				// or slower existing FAST slots (without ever evicting healthy GOLD/SILVER residential slots).
+				// or slower existing FAST slots (without ever evicting healthy GOLD/SILVER residential slots outside Speed Priority).
 				if !canUpgrade && isFastNode && (isWarpNode || isCommunityFast) && !freshOrBusy && i != p.primaryIdx {
 					if sc == 2 && resSlots >= 3 && fastSlots < maxFastSlots && node.SpeedKbps >= 3000 && (curSpeed < 2200 || node.SpeedKbps >= curSpeed+1500) {
 						canUpgrade = true
@@ -957,7 +1195,7 @@ func (p *Pool) adoptTunnel(node scanner.ProbedNode, tun transport.TransportSlot,
 					canUpgrade = false
 				}
 				if canUpgrade {
-					if needFastLane {
+					if needFastLane || (speedPriority && isSpeedMedia) {
 						// Replace the slowest (tie-break highest-RTT) non-primary slot for the Speed/Media lane.
 						if worstIdx < 0 || curSpeed < worstSpeed || (curSpeed == worstSpeed && curPing > worstPing) {
 							worstIdx = i
@@ -1121,7 +1359,7 @@ func (p *Pool) raceWarm(nodes []scanner.ProbedNode, concurrency int, allowUpgrad
 			if p.ctx.Err() != nil || localFails.Load() >= 2 {
 				break
 			}
-			if p.isBlacklisted(cand) || p.isDisallowedNode(cand) {
+			if isNonOVPNModularNode(cand) || p.isBlacklisted(cand) || p.isDisallowedNode(cand) {
 				continue
 			}
 			p.mu.RLock()
@@ -1252,6 +1490,18 @@ func (p *Pool) HasDedicatedNoAdsYouTubeSlot() bool {
 	return false
 }
 
+// ResetYouTubePin clears the currently pinned YouTube main-pool slot and immediately picks
+// the optimal slot for the active YouTube mode (4K speed vs No-Ads).
+func (p *Pool) ResetYouTubePin(preferNoAds bool) (int, bool) {
+	if p == nil {
+		return -1, false
+	}
+	p.mu.Lock()
+	p.youtubeSlotIdx = -1
+	p.mu.Unlock()
+	return p.PinBestExistingYouTubeSlot(preferNoAds)
+}
+
 // PinBestExistingYouTubeSlot selects the best currently healthy slot for YouTube traffic immediately
 // so YouTube starts with zero wait while any dedicated No-Ads hunt runs in the background.
 func (p *Pool) PinBestExistingYouTubeSlot(preferNoAds bool) (int, bool) {
@@ -1261,21 +1511,28 @@ func (p *Pool) PinBestExistingYouTubeSlot(preferNoAds bool) (int, bool) {
 	if target > len(p.slots) {
 		target = len(p.slots)
 	}
+	smartTier := p.smartTierRouting.Load()
+	nowUnix := time.Now().Unix()
 	bestIdx := -1
 	bestScore := -1 << 29
 	for i := 0; i < target; i++ {
 		s := p.slots[i]
 		s.mu.RLock()
 		ok := s.healthy && s.tun != nil && s.tun.Alive() && s.node != nil
-		var cc, tier, proto string
+		var cc, tier, proto, source string
 		var pingMs, speedKbps int
+		var isCustom, adFreeYT bool
 		if ok {
 			cc = s.node.ExitCountryCC
 			tier = s.node.Reputation.Tier
 			proto = s.node.Candidate.Proto
+			source = s.node.Candidate.Source
+			isCustom = s.node.Candidate.IsCustom
+			adFreeYT = s.node.AdFreeYT
 			pingMs = s.node.TargetPingMs
 			speedKbps = s.node.SpeedKbps
 		}
+		tun := s.tun
 		s.mu.RUnlock()
 		if !ok {
 			continue
@@ -1286,7 +1543,19 @@ func (p *Pool) PinBestExistingYouTubeSlot(preferNoAds bool) (int, bool) {
 		if ls := int(s.liveSpeedKbps.Load()); ls > 0 {
 			speedKbps = ls
 		}
-		sc := scoreSlotForHost(tier, proto, speedKbps, pingMs, s.activeStreams.Load(), int64(s.consecFails.Load()), cc, preferNoAds)
+		isWarpSlot := tun != nil && isWarpTransportKind(tun.TransportKind())
+		isCommunitySlot := strings.EqualFold(source, "community") && !isCustom
+		isFastSlot := strings.EqualFold(tier, "FAST") || isWarpSlot || isCommunitySlot
+		hasUDPAccel := false
+		if tel, okTel := transport.AsTelemetry(tun); okTel && tel.UDPAccelReady() {
+			hasUDPAccel = true
+		}
+		congested := s.congestedUntilUnix.Load() > nowUnix
+		sc := scoreYouTubeCandidate(
+			tier, proto, speedKbps, pingMs, int(s.liveJitterMs.Load()), slotQueueDelayMs(s),
+			int64(s.consecFails.Load()), cc, adFreeYT, smartTier, isFastSlot, hasUDPAccel,
+			congested, preferNoAds, isLowJitterModernProto(proto, tun),
+		)
 		if sc > bestScore {
 			bestScore = sc
 			bestIdx = i
@@ -1655,24 +1924,84 @@ func (p *Pool) enqueueCandidateLocked(node scanner.ProbedNode) {
 		}
 	}
 	p.candidates = append(p.candidates, node)
-	sortCandidates(p.candidates)
+	sortCandidatesForMode(p.candidates, p.speedPriority.Load())
 	if len(p.candidates) > 200 {
 		p.candidates = p.candidates[:200]
 	}
 }
 
 func sortCandidates(nodes []scanner.ProbedNode) {
+	sortCandidatesForMode(nodes, false)
+}
+
+func sortCandidatesForMode(nodes []scanner.ProbedNode, speedPriority bool) {
+	if !speedPriority {
+		sort.Slice(nodes, func(i, j int) bool {
+			si, sj := tierScore(nodes[i].Reputation.Tier), tierScore(nodes[j].Reputation.Tier)
+			if si != sj {
+				return si > sj
+			}
+			qi, qj := scanner.QualityCompositeScore(nodes[i]), scanner.QualityCompositeScore(nodes[j])
+			if qi != qj {
+				return qi > qj
+			}
+			return nodes[i].TargetPingMs < nodes[j].TargetPingMs
+		})
+		return
+	}
+	// Speed Priority mode: first reserve top 2 clean GOLD/SILVER nodes (primary + backup for StrictClean),
+	// then rank all remaining candidates (FAST, fast BRONZE, GOLD, SILVER) primarily by speed & low RTT.
 	sort.Slice(nodes, func(i, j int) bool {
-		si, sj := tierScore(nodes[i].Reputation.Tier), tierScore(nodes[j].Reputation.Tier)
-		if si != sj {
-			return si > sj
-		}
-		qi, qj := scanner.QualityCompositeScore(nodes[i]), scanner.QualityCompositeScore(nodes[j])
-		if qi != qj {
-			return qi > qj
+		fi, fj := speedPriorityFitness(nodes[i]), speedPriorityFitness(nodes[j])
+		if fi != fj {
+			return fi > fj
 		}
 		return nodes[i].TargetPingMs < nodes[j].TargetPingMs
 	})
+	topClean := make([]int, 0, 2)
+	for idx, n := range nodes {
+		t := strings.ToUpper(strings.TrimSpace(n.Reputation.Tier))
+		if (t == "GOLD" || (t == "SILVER" && n.Reputation.CleanCount >= 4)) && !strings.EqualFold(n.Candidate.Source, "community") {
+			topClean = append(topClean, idx)
+			if len(topClean) >= 2 {
+				break
+			}
+		}
+	}
+	if len(topClean) > 0 {
+		usedClean := make(map[int]bool, len(topClean))
+		reordered := make([]scanner.ProbedNode, 0, len(nodes))
+		for _, idx := range topClean {
+			usedClean[idx] = true
+			reordered = append(reordered, nodes[idx])
+		}
+		for idx, n := range nodes {
+			if !usedClean[idx] {
+				reordered = append(reordered, n)
+			}
+		}
+		copy(nodes, reordered)
+	}
+}
+
+func speedPriorityFitness(n scanner.ProbedNode) int {
+	score := n.SpeedKbps
+	if n.TargetPingMs > 0 {
+		if n.TargetPingMs <= 160 {
+			score += 1500
+		} else if n.TargetPingMs > 260 {
+			score -= (n.TargetPingMs - 260) * 35
+		}
+	}
+	switch strings.ToUpper(strings.TrimSpace(n.Reputation.Tier)) {
+	case "GOLD":
+		score += 800
+	case "SILVER":
+		score += 400
+	case "FAST":
+		score += 300
+	}
+	return score
 }
 
 // StartAutoHeal launches the background watchdog (every 3s for slot replacement + every 24s for active in-tunnel RTT probing).
@@ -2052,7 +2381,12 @@ func (p *Pool) checkAndHealSlotsLimit(maxCap int) {
 		gen  uint64
 		node scanner.ProbedNode
 	}
+	type warpDeath struct {
+		ep   string
+		kind string
+	}
 	var todo []task
+	var diedWarps []warpDeath
 	now := time.Now()
 	healthyCnt := 0
 	anyConnecting := false
@@ -2071,6 +2405,14 @@ func (p *Pool) checkAndHealSlotsLimit(maxCap int) {
 		}
 		dead := s.tun != nil && !s.tun.Alive()
 		empty := s.tun == nil && !s.connecting
+		var deadEp, deadKind string
+		if dead && s.tun != nil {
+			deadKind = s.tun.TransportKind()
+			deadEp = s.tun.Endpoint()
+			if deadEp == "" && s.node != nil {
+				deadEp = s.node.Candidate.Endpoint()
+			}
+		}
 		if s.healthy && s.tun != nil && s.tun.Alive() {
 			healthyCnt++
 		}
@@ -2082,6 +2424,9 @@ func (p *Pool) checkAndHealSlotsLimit(maxCap int) {
 		if dead {
 			p.logf("WARN", "слот %d (%s) оборвался; заменяем из резервного пула", i+1, s.exitIP())
 			p.closeSlotLocked(s)
+			if isWarpTransportKind(deadKind) {
+				diedWarps = append(diedWarps, warpDeath{ep: deadEp, kind: deadKind})
+			}
 			empty = true
 		}
 		if empty && p.deviceOnline.Load() && !p.InLocalNetBackoff() {
@@ -2094,6 +2439,12 @@ func (p *Pool) checkAndHealSlotsLimit(maxCap int) {
 		}
 	}
 	p.mu.Unlock()
+
+	if p.onWarpSlotDied != nil {
+		for _, dw := range diedWarps {
+			go p.onWarpSlotDied(dw.ep, dw.kind, "tunnel_closed")
+		}
+	}
 
 	for _, t := range todo {
 		go p.connectSlotPreclaimed(t.idx, t.node, 2, t.gen)
@@ -2240,18 +2591,24 @@ func (p *Pool) popNextCandidate() (scanner.ProbedNode, bool) {
 func (p *Pool) popNextCandidateLocked() (scanner.ProbedNode, bool) {
 	now := time.Now()
 	if p.smartTierRouting.Load() {
+		speedPriority := p.speedPriority.Load()
 		target := p.maxSlots
 		if target > len(p.slots) {
 			target = len(p.slots)
 		}
-		wantFast := desiredFastSlots(target, true)
+		wantFast := desiredFastSlotsForMode(target, true, speedPriority)
 		if wantFast > 0 {
 			fastSlots, resSlots := 0, 0
 			for i := 0; i < target; i++ {
 				s := p.slots[i]
 				s.mu.RLock()
 				if (s.healthy || s.connecting) && s.node != nil {
-					if strings.EqualFold(s.node.Reputation.Tier, "FAST") && !s.node.Candidate.IsCustom {
+					isSlotFast := strings.EqualFold(s.node.Reputation.Tier, "FAST") && !s.node.Candidate.IsCustom
+					if !isSlotFast && speedPriority && !s.node.Candidate.IsCustom && strings.EqualFold(s.node.Reputation.Tier, "BRONZE") &&
+						s.node.SpeedKbps >= 8000 && (s.node.TargetPingMs == 0 || s.node.TargetPingMs <= 220) {
+						isSlotFast = true
+					}
+					if isSlotFast {
 						fastSlots++
 					} else {
 						resSlots++
@@ -2259,12 +2616,18 @@ func (p *Pool) popNextCandidateLocked() (scanner.ProbedNode, bool) {
 				}
 				s.mu.RUnlock()
 			}
-			if fastSlots < wantFast && resSlots >= 2 {
+			minRes := 2
+			if speedPriority && target <= 5 {
+				minRes = 1
+			}
+			if fastSlots < wantFast && resSlots >= minRes {
 				bestFastIdx := -1
 				bestFastSpd := -1
 				bestFastPing := 1 << 30
 				for idx, n := range p.candidates {
-					if !strings.EqualFold(n.Reputation.Tier, "FAST") || n.SpeedKbps < 2500 || p.isBlacklisted(n) {
+					isFastCand := strings.EqualFold(n.Reputation.Tier, "FAST") && n.SpeedKbps >= 2500
+					isFastBronze := speedPriority && strings.EqualFold(n.Reputation.Tier, "BRONZE") && n.SpeedKbps >= 8000 && (n.TargetPingMs == 0 || n.TargetPingMs <= 220)
+					if (!isFastCand && !isFastBronze) || p.isBlacklisted(n) {
 						continue
 					}
 					epKey := n.Candidate.Endpoint()
@@ -2393,6 +2756,13 @@ func (p *Pool) connectSlotPreclaimed(slotIdx int, node scanner.ProbedNode, maxRe
 }
 
 func (p *Pool) connectSlotOnce(slotIdx int, node scanner.ProbedNode, keepConnectingOnFail bool, gen uint64) bool {
+	if isNonOVPNModularNode(node) {
+		p.mu.Lock()
+		delete(p.usedExitIPs, node.ExitIP)
+		delete(p.usedEndpoints, node.Candidate.Endpoint())
+		p.mu.Unlock()
+		return false
+	}
 	s := p.slots[slotIdx]
 	s.mu.Lock()
 	if gen != 0 && s.connectGen != gen {
@@ -2778,8 +3148,9 @@ func (p *Pool) OrderedUDPVoiceSlots() []int {
 			badge := s.tun.ProtocolBadge()
 			tel, hasTel := transport.AsTelemetry(s.tun)
 			isUDP = strings.EqualFold(badge, "udp") ||
-				strings.EqualFold(s.tun.TransportKind(), "warp_masque") ||
+				isWarpTransportKind(s.tun.TransportKind()) ||
 				strings.EqualFold(s.tun.TransportKind(), "hysteria2") ||
+				strings.EqualFold(s.tun.TransportKind(), "wireguard") ||
 				(hasTel && tel.UDPAccelReady())
 			if !isUDP && s.node != nil && !strings.HasPrefix(badge, "se") {
 				isUDP = strings.EqualFold(strings.TrimSpace(s.node.Candidate.Proto), "udp")
@@ -3154,13 +3525,14 @@ func (p *Pool) OrderedSlotsForClass(host string, trafficClass split.TrafficClass
 		ok := s.healthy && s.tun != nil && s.tun.Alive()
 		var tier, cc, proto, source string
 		var pingMs, speedKbps int
-		var isCustom bool
+		var isCustom, adFreeYT bool
 		if ok && s.node != nil {
 			tier = s.node.Reputation.Tier
 			cc = strings.ToUpper(strings.TrimSpace(s.node.ExitCountryCC))
 			proto = s.node.Candidate.Proto
 			source = s.node.Candidate.Source
 			isCustom = s.node.Candidate.IsCustom
+			adFreeYT = s.node.AdFreeYT
 			pingMs = s.node.TargetPingMs
 			speedKbps = s.node.SpeedKbps
 		}
@@ -3186,7 +3558,7 @@ func (p *Pool) OrderedSlotsForClass(host string, trafficClass split.TrafficClass
 		qDelayMs := slotQueueDelayMs(s)
 		hasBulk := s.hasActiveBulk.Load()
 		congested := s.congestedUntilUnix.Load() > nowUnix
-		isWarpSlot := tun != nil && strings.EqualFold(tun.TransportKind(), "warp_masque")
+		isWarpSlot := tun != nil && isWarpTransportKind(tun.TransportKind())
 		isCommunitySlot := strings.EqualFold(source, "community") && !isCustom
 		isFastSlot := strings.EqualFold(tier, "FAST") || isWarpSlot || isCommunitySlot
 		hasUDPAccel := false
@@ -3214,7 +3586,7 @@ func (p *Pool) OrderedSlotsForClass(host string, trafficClass split.TrafficClass
 			if congested {
 				composite -= 1800
 			}
-			if strings.EqualFold(proto, "udp") || (tun != nil && (strings.EqualFold(tun.TransportKind(), "warp_masque") || strings.EqualFold(tun.TransportKind(), "hysteria2"))) {
+			if strings.EqualFold(proto, "udp") || (tun != nil && (isWarpTransportKind(tun.TransportKind()) || strings.EqualFold(tun.TransportKind(), "hysteria2") || strings.EqualFold(tun.TransportKind(), "wireguard"))) {
 				composite += 220
 			}
 			if hasUDPAccel {
@@ -3270,20 +3642,11 @@ func (p *Pool) OrderedSlotsForClass(host string, trafficClass split.TrafficClass
 			composite -= 900
 		}
 		if isYT {
-			// YouTube quality stability: never penalize active HTTP/2 streams on the dedicated YT slot.
-			composite = scoreSlotForHost(tier, proto, speedKbps, pingMs, 0, int64(s.consecFails.Load()), cc, ytBoost) - jitterMs*2 - qDelayMs*2
-			if smartTier && isFastSlot && speedKbps >= 2500 && !split.IsNoAdsYouTubeCountry(cc) {
-				composite += 600
-			}
-			if hasUDPAccel {
-				composite += 250
-			}
-			if congested {
-				composite -= 1800
-			}
-			if (speedKbps > 0 && speedKbps < 1200) || pingMs > 1200 {
-				composite -= 2500
-			}
+			composite = scoreYouTubeCandidate(
+				tier, proto, speedKbps, pingMs, jitterMs, qDelayMs, int64(s.consecFails.Load()),
+				cc, adFreeYT, smartTier, isFastSlot, hasUDPAccel, congested, ytBoost,
+				isLowJitterModernProto(proto, tun),
+			)
 		}
 		healthy = append(healthy, slotMetric{
 			idx:          s.index,
@@ -3304,8 +3667,9 @@ func (p *Pool) OrderedSlotsForClass(host string, trafficClass split.TrafficClass
 	}
 
 	devProf, _ := p.deviceProfile.Load().(string)
+	speedPriority := p.speedPriority.Load()
 	prependShadow := func(list []int) []int {
-		if !isYT || shadow == nil {
+		if !isYT || shadow == nil || !p.youtubeNoAds.Load() {
 			return list
 		}
 		shadow.mu.RLock()
@@ -3322,7 +3686,7 @@ func (p *Pool) OrderedSlotsForClass(host string, trafficClass split.TrafficClass
 		if !shOk {
 			return list
 		}
-		if shouldBypassSlowShadow(devProf, shSpd, bestSpeed, shAdFree) {
+		if shouldBypassSlowShadowMode(devProf, shSpd, bestSpeed, shAdFree, speedPriority) {
 			return list
 		}
 		out := make([]int, 0, len(list)+1)
@@ -3412,6 +3776,7 @@ func (p *Pool) OrderedSlotsForClass(host string, trafficClass split.TrafficClass
 				h := healthy[i]
 				ytDegraded := (h.speedKbps > 0 && h.speedKbps < 1500 && bestSpeed >= h.speedKbps*2 && bestSpeed >= 2200) ||
 					(h.speedKbps > 0 && h.speedKbps < 1200 && bestSpeed >= 2000) ||
+					(!ytBoost && bestSpeed >= 10000 && h.speedKbps > 0 && h.speedKbps < 6000 && bestSpeed >= h.speedKbps*2) ||
 					(h.pingMs > 550 && bestPing < 280 && bestSpeed >= h.speedKbps)
 				if !ytDegraded {
 					healthy[i].score += 15000
@@ -3639,6 +4004,74 @@ func (p *Pool) OrderedSlotsForClass(host string, trafficClass split.TrafficClass
 	return p.OrderedHealthySlots()
 }
 
+func isLowJitterModernProto(proto string, tun transport.TransportSlot) bool {
+	if strings.EqualFold(proto, "udp") ||
+		strings.EqualFold(proto, "warp-awg") ||
+		strings.EqualFold(proto, "warp-h3") ||
+		strings.EqualFold(proto, "hy2") ||
+		strings.EqualFold(proto, "awg") ||
+		strings.EqualFold(proto, "wg") {
+		return true
+	}
+	if !transport.IsNil(tun) {
+		k := tun.TransportKind()
+		if isWarpTransportKind(k) || strings.EqualFold(k, "hysteria2") || strings.EqualFold(k, "wireguard") {
+			return true
+		}
+	}
+	return false
+}
+
+func scoreYouTubeCandidate(
+	tier, proto string,
+	speedKbps, pingMs, jitterMs, qDelayMs int,
+	consecFails int64,
+	exitCC string,
+	adFreeYT, smartTier, isFastSlot, hasUDPAccel, congested, ytNoAds, lowJitterModern bool,
+) int {
+	var composite int
+	if ytNoAds {
+		// Explicit "YouTube без рекламы": favor verified ad-free region servers & steady playback.
+		composite = scoreSlotForHost(tier, proto, speedKbps, pingMs, 0, consecFails, exitCC, true) - jitterMs*2 - qDelayMs*2
+		if lowJitterModern && !strings.EqualFold(proto, "udp") {
+			composite += 220
+		}
+		if adFreeYT {
+			composite += 2500
+		}
+		if smartTier && isFastSlot && speedKbps >= 2500 && !split.IsNoAdsYouTubeCountry(exitCC) {
+			composite += 600
+		}
+	} else {
+		// Explicit "YouTube 4K": prioritize raw high throughput, low RTT and low jitter regardless of tier/country.
+		spdScore := speedKbps / 8
+		if spdScore > 3500 {
+			spdScore = 3500
+		}
+		pPen := pingMs / 2
+		if pPen > 700 {
+			pPen = 700
+		}
+		composite = spdScore + 1000 - pPen - jitterMs*3 - qDelayMs*3 - int(consecFails)*300
+		if lowJitterModern {
+			composite += 220
+		}
+		if smartTier && isFastSlot && speedKbps >= 2500 {
+			composite += 600
+		}
+	}
+	if hasUDPAccel {
+		composite += 250
+	}
+	if congested {
+		composite -= 1800
+	}
+	if (speedKbps > 0 && speedKbps < 1200) || pingMs > 1200 {
+		composite -= 2500
+	}
+	return composite
+}
+
 func scoreSlotForHost(tier, proto string, speedKbps, pingMs int, streams, consecFails int64, exitCC string, ytNoAdsBoost bool) int {
 	tScore := tierScore(tier)
 	speedBonus := speedKbps / 15
@@ -3657,7 +4090,7 @@ func scoreSlotForHost(tier, proto string, speedKbps, pingMs int, streams, consec
 		pingPen = 700
 	}
 	score := tScore*220 + speedBonus - pingPen - int(streams)*85 - int(consecFails)*220
-	if strings.EqualFold(proto, "udp") {
+	if isLowJitterModernProto(proto, nil) {
 		score += 220
 	}
 	if ytNoAdsBoost && split.IsNoAdsYouTubeCountry(exitCC) {
@@ -4144,8 +4577,12 @@ func (p *Pool) evictAndReplaceSlot(slotIdx int, expectedTunID uint64) {
 	s.mu.RLock()
 	stillTarget := s.healthy && !s.connecting && s.tun != nil &&
 		(expectedTunID == 0 || s.tun.ID() == expectedTunID)
-	var oldEp string
-	if s.node != nil {
+	var oldEp, oldKind string
+	if s.tun != nil {
+		oldKind = s.tun.TransportKind()
+		oldEp = s.tun.Endpoint()
+	}
+	if oldEp == "" && s.node != nil {
 		oldEp = s.node.Candidate.Endpoint()
 	}
 	s.mu.RUnlock()
@@ -4171,6 +4608,10 @@ func (p *Pool) evictAndReplaceSlot(slotIdx int, expectedTunID uint64) {
 	hc := p.healthyCountLocked(p.maxSlots)
 	p.mu.Unlock()
 
+	if isWarpTransportKind(oldKind) && p.onWarpSlotDied != nil {
+		go p.onWarpSlotDied(oldEp, oldKind, "health_evict")
+	}
+
 	p.logf("WARN", "слот %d (%s) не отвечает — выводим из пула и заменяем", slotIdx+1, oldIP)
 	p.ensureHealthyPrimary()
 	if ok {
@@ -4182,7 +4623,7 @@ func (p *Pool) evictAndReplaceSlot(slotIdx int, expectedTunID uint64) {
 	}
 }
 
-// RecordSuccess resets consecutive failure counter on a healthy slot.
+// RecordSuccess resets consecutive failure and stall counters on a healthy slot.
 func (p *Pool) RecordSuccess(slotIdx int) {
 	if slotIdx >= MultiHopSlotBase {
 		return
@@ -4190,8 +4631,113 @@ func (p *Pool) RecordSuccess(slotIdx int) {
 	p.mu.RLock()
 	if s := p.slotLocked(slotIdx); s != nil {
 		s.consecFails.Store(0)
+		s.stallCount.Store(0)
 	}
 	p.mu.RUnlock()
+}
+
+// RecordSlotStall handles a silent data-plane traffic freeze detected by L3 NAT, Gateway, or bandwidth watchdog.
+// Marks the slot congested immediately, rotates primary away if needed, probes in-tunnel health, and evicts or clears wedged slots.
+func (p *Pool) RecordSlotStall(slotIdx int, reason string) {
+	if p == nil || p.ctx.Err() != nil || !p.deviceOnline.Load() || p.InLocalNetBackoff() {
+		return
+	}
+	if slotIdx >= MultiHopSlotBase {
+		go p.EnsureMultiHop()
+		return
+	}
+	p.RecordSlotCongestion(slotIdx, 25*time.Second)
+
+	p.mu.RLock()
+	sl := p.slotLocked(slotIdx)
+	isPrimary := slotIdx != ShadowSlotIndex && slotIdx == p.primaryIdx
+	dnsList := append([]netip.Addr(nil), p.dnsServers...)
+	p.mu.RUnlock()
+	if sl == nil {
+		return
+	}
+
+	sl.mu.RLock()
+	ok := sl.healthy && !sl.connecting && sl.tun != nil
+	tun := sl.tun
+	var exitIP string
+	var tunID uint64
+	if tun != nil {
+		tunID = tun.ID()
+	}
+	if sl.node != nil {
+		exitIP = sl.node.ExitIP
+	}
+	sl.mu.RUnlock()
+	if !ok || tun == nil {
+		return
+	}
+
+	if isPrimary {
+		_, _ = p.rotatePrimaryIf(slotIdx)
+	}
+
+	nowSec := time.Now().Unix()
+	winStart := sl.stallWindowStart.Load()
+	if winStart == 0 || nowSec-winStart > 35 {
+		sl.stallWindowStart.Store(nowSec)
+		sl.stallCount.Store(0)
+	}
+	stalls := sl.stallCount.Add(1)
+	if !sl.stallProbing.CompareAndSwap(false, true) {
+		return
+	}
+
+	p.wg.Add(1)
+	go p.probeAndHealStalledSlot(sl, slotIdx, tunID, tun, dnsList, exitIP, reason, stalls)
+}
+
+func (p *Pool) probeAndHealStalledSlot(
+	sl *slot,
+	slotIdx int,
+	expectedTunID uint64,
+	tun transport.TransportSlot,
+	dnsList []netip.Addr,
+	exitIP, reason string,
+	stalls int32,
+) {
+	defer p.wg.Done()
+	defer sl.stallProbing.Store(false)
+
+	if p.ctx.Err() != nil {
+		return
+	}
+	pCtx, cancel := context.WithTimeout(p.ctx, 1800*time.Millisecond)
+	_, err := tun.ProbeHealth(pCtx, dnsList)
+	cancel()
+	if p.ctx.Err() != nil {
+		return
+	}
+
+	if err != nil || !tun.Alive() || stalls >= 2 {
+		p.stallHealCount.Add(1)
+		if slotIdx == ShadowSlotIndex {
+			p.logf("WARN", "[heal] Теневой YouTube-слот (%s) завис (%s) — переключение на основной пул", exitIP, reason)
+			p.ClearShadowYouTube()
+			return
+		}
+		p.mu.RLock()
+		hc := p.healthyCountLocked(p.maxSlots)
+		p.mu.RUnlock()
+		if !tun.Alive() || hc > 1 {
+			p.logf("WARN", "[heal] Слот %d (%s) завис (%s) — разрыв потоков и замена узла", slotIdx+1, exitIP, reason)
+			sl.consecFails.Store(4)
+			p.evictAndReplaceSlot(slotIdx, expectedTunID)
+		} else {
+			p.logf("WARN", "[heal] Единственный слот %d (%s) завис (%s) — срочный поиск замены", slotIdx+1, exitIP, reason)
+			go p.fillEmptySlots()
+			p.notifyZeroHealthy()
+		}
+		return
+	}
+
+	p.stallHealCount.Add(1)
+	p.logf("INFO", "[heal] Зависание потока на слоте %d (%s) вылечено — трафик перенаправлен", slotIdx+1, reason)
 }
 
 // SelectSlot pins a specific healthy slot as primary without interrupting existing connections.
@@ -4249,10 +4795,17 @@ func (p *Pool) BlacklistCurrentAndRotate(reason string, ttl time.Duration) (stri
 	p.mu.RUnlock()
 
 	cur.mu.RLock()
-	var bannedExit, bannedEntry string
+	var bannedExit, bannedEntry, bannedEP, bannedKind string
 	if cur.node != nil {
 		bannedExit = cur.node.ExitIP
 		bannedEntry = cur.node.Candidate.EntryIP
+		bannedEP = cur.node.Candidate.Endpoint()
+	}
+	if cur.tun != nil {
+		bannedKind = cur.tun.TransportKind()
+		if bannedEP == "" {
+			bannedEP = cur.tun.Endpoint()
+		}
 	}
 	cur.mu.RUnlock()
 
@@ -4267,6 +4820,9 @@ func (p *Pool) BlacklistCurrentAndRotate(reason string, ttl time.Duration) (stri
 
 	_, _ = p.RotatePrimary()
 	p.closeSlot(cur)
+	if isWarpTransportKind(bannedKind) && p.onWarpSlotDied != nil {
+		go p.onWarpSlotDied(bannedEP, bannedKind, "blacklisted")
+	}
 	if nextNode, ok := p.popNextCandidate(); ok {
 		go p.connectSlot(curIdx, nextNode, 2)
 	}
@@ -4354,7 +4910,7 @@ func (p *Pool) Snapshot() (states []SlotState, primaryIdx int, healthyCount int,
 				st.SlotRole = "Загрузка"
 			case s.videoFlows.Load() > 0:
 				st.SlotRole = "Видео"
-			case strings.EqualFold(st.TransportKind, "warp_masque"):
+			case isWarpTransportKind(st.TransportKind):
 				st.SlotRole = "Видео / FAST"
 			case strings.EqualFold(s.node.Reputation.Tier, "FAST"):
 				st.SlotRole = "Видео / Соцсети"
@@ -4461,6 +5017,10 @@ func (p *Pool) ActiveSummary() (healthyCount int, exitIP, cc, tier string, clean
 // to faster main pool slots so high-bitrate streaming never stalls in rebuffer loops,
 // including when the shadow node is in an ad-free region.
 func shouldBypassSlowShadow(deviceProfile string, shadowSpeedKbps, bestMainSpeedKbps int, shadowAdFree bool) bool {
+	return shouldBypassSlowShadowMode(deviceProfile, shadowSpeedKbps, bestMainSpeedKbps, shadowAdFree, false)
+}
+
+func shouldBypassSlowShadowMode(deviceProfile string, shadowSpeedKbps, bestMainSpeedKbps int, shadowAdFree, speedPriority bool) bool {
 	if shadowSpeedKbps <= 0 || bestMainSpeedKbps <= 0 {
 		return false
 	}
@@ -4469,6 +5029,11 @@ func shouldBypassSlowShadow(deviceProfile string, shadowSpeedKbps, bestMainSpeed
 		return true
 	}
 	if strings.EqualFold(deviceProfile, "tv") {
+		if speedPriority {
+			if shadowSpeedKbps < 3500 && bestMainSpeedKbps >= 8000 && shadowSpeedKbps*2 <= bestMainSpeedKbps {
+				return true
+			}
+		}
 		if shadowSpeedKbps < 1400 && bestMainSpeedKbps >= 2200 && shadowSpeedKbps*2 <= bestMainSpeedKbps {
 			return true
 		}
@@ -4479,6 +5044,9 @@ func shouldBypassSlowShadow(deviceProfile string, shadowSpeedKbps, bestMainSpeed
 			return true
 		}
 		return false
+	}
+	if speedPriority && shadowSpeedKbps < 6000 && bestMainSpeedKbps >= 8000 && bestMainSpeedKbps >= shadowSpeedKbps*2 {
+		return true
 	}
 	if shadowSpeedKbps < 1000 && bestMainSpeedKbps >= 2000 && shadowSpeedKbps*2 <= bestMainSpeedKbps {
 		return true

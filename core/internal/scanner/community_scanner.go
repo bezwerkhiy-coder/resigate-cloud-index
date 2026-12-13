@@ -24,12 +24,13 @@ import (
 type CommunityScanConfig struct {
 	Candidates        []catalog.ProxyCandidate
 	ExcludedCountries []string
-	MaxAlive          int // stop once this many verified nodes are found (default 8)
-	MaxProbes         int // hard upper bound on probed candidates per sweep (default 120)
-	Concurrency       int // parallel workers (Wi-Fi: 3-4, LTE: 1-2, Low-RAM TV: 2, CI: 16)
-	SYNPacingPerSec   int // optional polite probe rate cap on LTE (0 = unlimited)
-	MinCommunityKbps  int // minimum burst speed for untrusted public nodes (default 800 kbps)
-	MinTrustedKbps    int // minimum burst speed for trusted user subscription nodes (default 250 kbps)
+	MaxAlive          int  // stop once this many verified nodes are found (default 8)
+	MaxProbes         int  // hard upper bound on probed candidates per sweep (default 120)
+	Concurrency       int  // parallel workers (Wi-Fi: 3-4, LTE: 1-2, Low-RAM TV: 2, CI: 16)
+	SYNPacingPerSec   int  // optional polite probe rate cap on LTE (0 = unlimited)
+	PreferTCP         bool // demote QUIC/Hysteria2 when NetProbe observed blocked UDP
+	MinCommunityKbps  int  // minimum burst speed for untrusted public nodes (default 800 kbps)
+	MinTrustedKbps    int  // minimum burst speed for trusted user subscription nodes (default 250 kbps)
 	ShouldPause       func() bool
 	OnVerified        func(node ProbedNode, liveSlot transport.TransportSlot) bool
 	OnLog             func(level, comp, msg string)
@@ -41,7 +42,20 @@ type CommunityScanStats struct {
 	TCPReachable int
 	Verified     int
 	Adopted      int
+	FailDial     int
+	Fail204      int
+	FailSlow     int
+	FailDNS      int
+	FailGeo      int
 }
+
+var (
+	errStageDial = errors.New("stage_dial")
+	errStage204  = errors.New("stage_204")
+	errStageSlow = errors.New("stage_slow")
+	errStageDNS  = errors.New("stage_dns")
+	errStageGeo  = errors.New("stage_geo")
+)
 
 // DialProxyTransportSlot parses a vless://, hy2://, hysteria2://, or webtunnel:// URI
 // and initializes its modular TransportSlot driver.
@@ -122,11 +136,13 @@ func RunCommunityScan(ctx context.Context, cfg CommunityScanConfig, bl *catalog.
 		}
 	}
 
-	// Stage 0: Prioritize trusted user subscriptions, then REALITY / Hysteria2 / XHTTP / gRPC.
+	// Stage 0: Prioritize trusted user subscriptions, warm/cloud pre-verified nodes, then
+	// interleave public feeds by SourceName so no single 400-node list starves CP-020/Au1rxx/MatinGhanbari.
 	ordered := append([]catalog.ProxyCandidate(nil), cfg.Candidates...)
 	sort.SliceStable(ordered, func(i, j int) bool {
-		return communityCandidatePriority(ordered[i]) > communityCandidatePriority(ordered[j])
+		return communityCandidatePriorityWithMode(ordered[i], cfg.PreferTCP) > communityCandidatePriorityWithMode(ordered[j], cfg.PreferTCP)
 	})
+	ordered = interleaveCommunitySources(ordered)
 	if len(ordered) > cfg.MaxProbes {
 		ordered = ordered[:cfg.MaxProbes]
 	}
@@ -151,6 +167,7 @@ func RunCommunityScan(ctx context.Context, cfg CommunityScanConfig, bl *catalog.
 	verified := make([]ProbedNode, 0, cfg.MaxAlive)
 	seenExit := make(map[string]bool, cfg.MaxAlive)
 	var probedCnt, tcpReachCnt, verifiedCnt, adoptedCnt atomic.Int32
+	var failDialCnt, fail204Cnt, failSlowCnt, failDNSCnt, failGeoCnt atomic.Int32
 
 	var wg sync.WaitGroup
 	for w := 0; w < cfg.Concurrency; w++ {
@@ -186,6 +203,18 @@ func RunCommunityScan(ctx context.Context, cfg CommunityScanConfig, bl *catalog.
 				if err != nil || node == nil || liveSlot == nil {
 					if liveSlot != nil {
 						_ = liveSlot.Close()
+					}
+					switch {
+					case errors.Is(err, errStage204):
+						fail204Cnt.Add(1)
+					case errors.Is(err, errStageSlow):
+						failSlowCnt.Add(1)
+					case errors.Is(err, errStageDNS):
+						failDNSCnt.Add(1)
+					case errors.Is(err, errStageGeo):
+						failGeoCnt.Add(1)
+					default:
+						failDialCnt.Add(1)
 					}
 					continue
 				}
@@ -241,26 +270,44 @@ feedLoop:
 		TCPReachable: int(tcpReachCnt.Load()),
 		Verified:     int(verifiedCnt.Load()),
 		Adopted:      int(adoptedCnt.Load()),
+		FailDial:     int(failDialCnt.Load()),
+		Fail204:      int(fail204Cnt.Load()),
+		FailSlow:     int(failSlowCnt.Load()),
+		FailDNS:      int(failDNSCnt.Load()),
+		FailGeo:      int(failGeoCnt.Load()),
 	}
 }
 
 func communityCandidatePriority(c catalog.ProxyCandidate) int {
+	return communityCandidatePriorityWithMode(c, false)
+}
+
+func communityCandidatePriorityWithMode(c catalog.ProxyCandidate, preferTCP bool) int {
 	score := 0
 	if c.Trusted {
 		score += 1000
 	}
+	if strings.EqualFold(c.SourceName, "warm_cache") || strings.EqualFold(c.SourceName, "community_cache") {
+		score += 400
+	} else if strings.EqualFold(c.SourceName, "cloud_index") {
+		score += 350
+	}
 	if c.WhitelistFeed {
-		score += 120
+		score += 80
 	}
 	switch c.Protocol {
 	case "hysteria2":
-		score += 90
+		if preferTCP {
+			score -= 100
+		} else {
+			score += 90
+		}
 	case "vless":
 		switch c.Security {
 		case "reality":
-			score += 85
+			score += 95
 		case "tls":
-			score += 65
+			score += 70
 		default:
 			score += 20
 		}
@@ -281,6 +328,53 @@ func communityCandidatePriority(c catalog.ProxyCandidate) int {
 		score += 15
 	}
 	return score
+}
+
+func interleaveCommunitySources(sorted []catalog.ProxyCandidate) []catalog.ProxyCandidate {
+	if len(sorted) <= 16 {
+		return sorted
+	}
+	var priority []catalog.ProxyCandidate
+	buckets := make(map[string][]catalog.ProxyCandidate)
+	var keys []string
+	for _, c := range sorted {
+		if c.Trusted || strings.EqualFold(c.SourceName, "warm_cache") || strings.EqualFold(c.SourceName, "community_cache") || strings.EqualFold(c.SourceName, "cloud_index") {
+			priority = append(priority, c)
+			continue
+		}
+		k := c.SourceName
+		if k == "" {
+			k = "community"
+		}
+		if _, exists := buckets[k]; !exists {
+			keys = append(keys, k)
+		}
+		buckets[k] = append(buckets[k], c)
+	}
+	out := make([]catalog.ProxyCandidate, 0, len(sorted))
+	out = append(out, priority...)
+	const chunk = 6
+	for rem := len(sorted) - len(priority); rem > 0; {
+		progressed := false
+		for _, k := range keys {
+			b := buckets[k]
+			if len(b) == 0 {
+				continue
+			}
+			take := chunk
+			if len(b) < take {
+				take = len(b)
+			}
+			out = append(out, b[:take]...)
+			buckets[k] = b[take:]
+			rem -= take
+			progressed = true
+		}
+		if !progressed {
+			break
+		}
+	}
+	return out
 }
 
 func waitWhilePaused(ctx context.Context, shouldPause func() bool) bool {
@@ -318,7 +412,7 @@ func VerifyProxyCandidate(
 		d := net.Dialer{Timeout: 1200 * time.Millisecond}
 		raw, err := d.DialContext(ctx, "tcp", net.JoinHostPort(cand.Host, fmt.Sprintf("%d", cand.Port)))
 		if err != nil {
-			return nil, nil, false, err
+			return nil, nil, false, fmt.Errorf("%w: %v", errStageDial, err)
 		}
 		_ = raw.Close()
 		tcpPingMs = int(time.Since(t0).Milliseconds())
@@ -330,21 +424,21 @@ func VerifyProxyCandidate(
 	// Stage 2: Establish real transport slot (REALITY HMAC-SHA512 / TLS / HY2 HTTP3-233) & strict X.509 probe.
 	slot, host, port, remark, err := DialProxyTransportSlot(ctx, cand.URI)
 	if err != nil || slot == nil {
-		return nil, nil, cand.Protocol != "hysteria2", err
+		return nil, nil, cand.Protocol != "hysteria2", fmt.Errorf("%w: %v", errStageDial, err)
 	}
 	reached := true
 
 	inTunTr := &http.Transport{
 		DialContext:           slot.DialContext,
 		TLSClientConfig:       &tls.Config{InsecureSkipVerify: false, MinVersion: tls.VersionTLS12}, // STRICT X.509 anti-MITM!
-		TLSHandshakeTimeout:   3500 * time.Millisecond,
-		ResponseHeaderTimeout: 3500 * time.Millisecond,
+		TLSHandshakeTimeout:   4500 * time.Millisecond,
+		ResponseHeaderTimeout: 5000 * time.Millisecond,
 		DisableKeepAlives:     false,
 		MaxIdleConns:          2,
 	}
 	defer inTunTr.CloseIdleConnections()
 	inTunClient := &http.Client{
-		Timeout:   4500 * time.Millisecond,
+		Timeout:   6000 * time.Millisecond,
 		Transport: inTunTr,
 	}
 
@@ -352,7 +446,7 @@ func VerifyProxyCandidate(
 	rtt1, err := strictHTTPS204Probe(ctx, inTunClient)
 	if err != nil {
 		_ = slot.Close()
-		return nil, nil, reached, fmt.Errorf("strict 204 probe #1: %w", err)
+		return nil, nil, reached, fmt.Errorf("%w: %v", errStage204, err)
 	}
 	rtt2, err := strictHTTPS204Probe(ctx, inTunClient)
 	if err != nil {
@@ -367,7 +461,7 @@ func VerifyProxyCandidate(
 	}
 	if targetPingMs > 1800 && !cand.Trusted {
 		_ = slot.Close()
-		return nil, nil, reached, fmt.Errorf("high latency %dms", targetPingMs)
+		return nil, nil, reached, fmt.Errorf("%w: high latency %dms", errStageSlow, targetPingMs)
 	}
 
 	// Stage 3A: 256 KB HTTPS burst download -> simultaneously detects 16 KB TSPU cutoff AND measures real throughput!
@@ -378,18 +472,19 @@ func VerifyProxyCandidate(
 	}
 	if speedKbps < minSpeed {
 		_ = slot.Close()
-		return nil, nil, reached, fmt.Errorf("slow or 16KB-stalled (%d kbps < %d)", speedKbps, minSpeed)
+		return nil, nil, reached, fmt.Errorf("%w: slow or stalled (%d kbps < %d)", errStageSlow, speedKbps, minSpeed)
 	}
 
-	// Stage 3B: In-tunnel DNS sanity check (must resolve to public IPv4/IPv6, not poisoned 0.0.0.0/127.0.0.1).
+	// Stage 3B: In-tunnel DNS poisoning check. Do NOT fail nodes that simply firewall outbound TCP/53
+	// (many public VLESS/HY2 panels drop 1.1.1.1:53 while cleanly resolving domains via Xray/DoT).
+	// Stage 2 + 3A already proved public HTTPS + valid Google X.509 cert + 256 KB burst throughput.
 	dnsCtx, dnsCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	addrs, dnsErr := slot.LookupHost(dnsCtx, "www.google.com")
 	dnsCancel()
-	if dnsErr != nil || !hasPublicResolvedIP(addrs) {
-		// Allow trusted user nodes even if remote DNS-over-TCP is blocked, since FakeIP/DoT handles DNS.
+	if dnsErr == nil && len(addrs) > 0 && !hasPublicResolvedIP(addrs) {
 		if !cand.Trusted {
 			_ = slot.Close()
-			return nil, nil, reached, errors.New("in-tunnel DNS sanity check failed")
+			return nil, nil, reached, fmt.Errorf("%w: poisoned DNS response %v", errStageDNS, addrs)
 		}
 	}
 
@@ -423,11 +518,11 @@ func VerifyProxyCandidate(
 	}
 	if bl != nil && bl.Contains(exitIP) {
 		_ = slot.Close()
-		return nil, nil, reached, errors.New("exit IP blacklisted")
+		return nil, nil, reached, fmt.Errorf("%w: exit IP blacklisted", errStageGeo)
 	}
 	if !cand.Trusted && excludedCC[exitCC] {
 		_ = slot.Close()
-		return nil, nil, reached, fmt.Errorf("excluded exit country %s", exitCC)
+		return nil, nil, reached, fmt.Errorf("%w: excluded exit country %s", errStageGeo, exitCC)
 	}
 
 	// Stage 3D: Reputation & strict trust isolation!
@@ -504,7 +599,7 @@ func VerifyProxyCandidate(
 }
 
 func strictHTTPS204Probe(ctx context.Context, client *http.Client) (int, error) {
-	pCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+	pCtx, cancel := context.WithTimeout(ctx, 5500*time.Millisecond)
 	defer cancel()
 	req, err := http.NewRequestWithContext(pCtx, http.MethodGet, "https://www.gstatic.com/generate_204", nil)
 	if err != nil {
