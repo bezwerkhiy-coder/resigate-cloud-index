@@ -1,0 +1,49 @@
+name: Update ResiGate Signed Cloud Index
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-index:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.3'
+          cache-dependency-path: core/go.sum
+
+      - name: Generate gzipped Ed25519-signed node index (VPNGate + VLESS/HY2)
+        working-directory: core
+        env:
+          RESIGATE_INDEX_PRIVKEY: ${{ secrets.RESIGATE_INDEX_PRIVKEY }}
+        run: |
+          mkdir -p ../dist
+          go run ./cmd/indexgen -probe -include-community -max-nodes 100 -max-community 25 -ttl 6h -out ../dist/index_v1.json.gz
+
+      - name: Upload index artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: resigate-cloud-index
+          path: dist/index_v1.json.gz
+          retention-days: 2
+
+      - name: Publish index_v1.json.gz to orphan branch index-data (raw + jsDelivr CDN)
+        if: ${{ secrets.RESIGATE_INDEX_PRIVKEY != '' }}
+        run: |
+          git config user.name "resigate-index-bot"
+          git config user.email "bot@users.noreply.github.com"
+          TMPDIR=$(mktemp -d)
+          cp dist/index_v1.json.gz "$TMPDIR/index_v1.json.gz"
+          git checkout --orphan index-data
+          git rm -rf . >/dev/null 2>&1 || true
+          cp "$TMPDIR/index_v1.json.gz" ./index_v1.json.gz
+          git add index_v1.json.gz
+          git commit -m "chore(index): update signed index_v1.json.gz [skip ci]"
+          git push --force origin index-data
