@@ -443,3 +443,36 @@ func (f *failAfterReader) Read(p []byte) (int, error) {
 	}
 	return n, nil
 }
+
+func TestFetchYouTubeWatchHTMLWithTTFBExcludesBodyTransfer(t *testing.T) {
+	chunk := make([]byte, 32768)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		_, _ = w.Write(chunk)
+		if fl != nil {
+			fl.Flush()
+		}
+		time.Sleep(450 * time.Millisecond)
+		_, _ = w.Write(chunk)
+	}))
+	defer srv.Close()
+
+	cl := &http.Client{
+		Timeout: 3 * time.Second,
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			u, _ := http.NewRequestWithContext(req.Context(), req.Method, srv.URL+req.URL.RequestURI(), req.Body)
+			return srv.Client().Do(u)
+		}),
+	}
+	body, ttfbMs, err := fetchYouTubeWatchHTMLWithTTFB(context.Background(), cl, "dQw4w9WgXcQ")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(body) != len(chunk)*2 {
+		t.Fatalf("unexpected body length: %d", len(body))
+	}
+	if ttfbMs <= 0 || ttfbMs >= 300 {
+		t.Fatalf("expected TTFB < 300ms (excluding 450ms body delay), got %dms", ttfbMs)
+	}
+}

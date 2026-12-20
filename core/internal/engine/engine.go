@@ -2997,14 +2997,6 @@ func (e *Engine) tryActivateShadowCache(
 		if ytLat > 0 {
 			n.TargetPingMs = ytLat
 		}
-		rttCtx, rttCancel := context.WithTimeout(ctx, 1800*time.Millisecond)
-		if liveRTT, rerr := slot.ProbeHealth(rttCtx, dnsAddrs); rerr == nil && liveRTT > 0 && n.TargetPingMs == 0 {
-			n.TargetPingMs = liveRTT
-		}
-		rttCancel()
-		if verifiedAF && googleGL != "" && split.IsNoAdsYouTubeCountry(googleGL) {
-			n.ExitCountryCC = googleGL
-		}
 		bestMainSpd := 0
 		if p != nil {
 			states, _, _, _, _, _ := p.Snapshot()
@@ -3014,8 +3006,19 @@ func (e *Engine) tryActivateShadowCache(
 				}
 			}
 		}
-		accepted := false
 		maxPing := maxHealthyAdFreeShadowPingMs(bestMainSpd)
+		if n.TargetPingMs == 0 || n.TargetPingMs > maxPing {
+			// Cold HTTPS watch TTFB can include multi-RTT handshake overhead; measure warm tunnel RTT.
+			rttCtx, rttCancel := context.WithTimeout(ctx, 2*time.Second)
+			if liveRTT, rerr := slot.ProbeHealth(rttCtx, dnsAddrs); rerr == nil && liveRTT > 0 {
+				n.TargetPingMs = liveRTT
+			}
+			rttCancel()
+		}
+		if verifiedAF && googleGL != "" && split.IsNoAdsYouTubeCountry(googleGL) {
+			n.ExitCountryCC = googleGL
+		}
+		accepted := false
 		if n.TargetPingMs > maxPing {
 			_ = slot.Close()
 			e.addLog("INFO", "youtube", fmt.Sprintf("Теневой YouTube-кэш отклонён (%s, %s): пинг %d мс > %d мс (live=%d кбит/с)",
@@ -6117,11 +6120,23 @@ func (e *Engine) maybePromoteWarpEgressForYouTube(ctx context.Context, cfg Confi
 	}
 	hardFloor := shadowCacheHardFloorKbps(effProf)
 	maxPing := maxHealthyAdFreeShadowPingMs(bestMain)
-	if !fullOK || !af2 || gl2 == "" || !split.IsNoAdsYouTubeCountry(gl2) || kbps < hardFloor || ytLat > maxPing {
+	effLat := ytLat
+	if fullOK && af2 && gl2 != "" && split.IsNoAdsYouTubeCountry(gl2) && kbps >= hardFloor && (effLat == 0 || effLat > maxPing) {
+		rttCtx, rttCancel := context.WithTimeout(ctx, 2200*time.Millisecond)
+		if liveRTT, rerr := dedicatedSlot.ProbeHealth(rttCtx, dnsAddrs); rerr == nil && liveRTT > 0 {
+			effLat = liveRTT
+		}
+		rttCancel()
+	}
+	if !fullOK || !af2 || gl2 == "" || !split.IsNoAdsYouTubeCountry(gl2) || kbps < hardFloor || effLat > maxPing {
+		if fullOK && af2 && gl2 != "" && split.IsNoAdsYouTubeCountry(gl2) {
+			e.addLog("INFO", "youtube", fmt.Sprintf("WARP-egress отклонён (%s): GL=%s %dkbps<%d или пинг=%dмс>%dмс diag=%s",
+				wProbe.Endpoint, gl2, kbps, hardFloor, effLat, maxPing, diag2))
+		}
 		_ = dedicatedSlot.Close()
 		return
 	}
-	e.adoptWarpYouTubeShadow(p, gw, dedicatedSlot, wProbe, ytLat, kbps, gl2, fmt.Sprintf("WARP-egress без рекламы, GL=%s", gl2))
+	e.adoptWarpYouTubeShadow(p, gw, dedicatedSlot, wProbe, effLat, kbps, gl2, fmt.Sprintf("WARP-egress без рекламы, GL=%s", gl2))
 }
 
 func (e *Engine) tryFallbackWarpYouTubeHunt(
@@ -6201,19 +6216,39 @@ func (e *Engine) tryFallbackWarpYouTubeHunt(
 		vCtx, vCancel := context.WithTimeout(ctx, 18*time.Second)
 		ytLat, kbps, af, gl, ytDiag, ok := scanner.VerifyTransportSlotYouTubeNoAdsDiag(vCtx, wgSlot, "CF")
 		vCancel()
-		if ok && af && gl != "" && split.IsNoAdsYouTubeCountry(gl) && kbps >= hardFloor && ytLat <= maxPing {
-			if e.adoptWarpYouTubeShadow(p, gw, wgSlot, wProbe, ytLat, kbps, gl, fmt.Sprintf("WARP-AWG через слот #%d, GL=%s без рекламы (%s)", carrierIdx+1, gl, ytDiag)) {
+		effLat := ytLat
+		adFreeGL := ok && af && gl != "" && split.IsNoAdsYouTubeCountry(gl)
+		if adFreeGL && kbps >= hardFloor && (effLat == 0 || effLat > maxPing) {
+			rttCtx, rttCancel := context.WithTimeout(ctx, 2200*time.Millisecond)
+			if liveRTT, rerr := wgSlot.ProbeHealth(rttCtx, dnsAddrs); rerr == nil && liveRTT > 0 {
+				effLat = liveRTT
+			}
+			rttCancel()
+		}
+		if adFreeGL && kbps >= hardFloor && effLat <= maxPing {
+			if e.adoptWarpYouTubeShadow(p, gw, wgSlot, wProbe, effLat, kbps, gl, fmt.Sprintf("WARP-AWG через слот #%d, GL=%s без рекламы (%d мс, %s)", carrierIdx+1, gl, effLat, ytDiag)) {
 				return true
 			}
+			probedSummaries = append(probedSummaries, fmt.Sprintf("#%d(%s)→GL=%s(adopt_err,%dkbps,%dms,%s)", carrierIdx+1, carrierCC, gl, kbps, effLat, ytDiag))
+			_ = wgSlot.Close()
+			continue
 		}
 		if gl == "" {
 			gl = "?"
 		}
-		probedSummaries = append(probedSummaries, fmt.Sprintf("#%d(%s)→GL=%s(ok=%v,af=%v,%dkbps,%s)", carrierIdx+1, carrierCC, gl, ok, af, kbps, ytDiag))
+		reason := ""
+		if adFreeGL {
+			if kbps < hardFloor {
+				reason = fmt.Sprintf(",low_spd<%d", hardFloor)
+			} else if effLat > maxPing {
+				reason = fmt.Sprintf(",high_lat>%d", maxPing)
+			}
+		}
+		probedSummaries = append(probedSummaries, fmt.Sprintf("#%d(%s)→GL=%s(ok=%v,af=%v,%dkbps,%dms%s,%s)", carrierIdx+1, carrierCC, gl, ok, af, kbps, effLat, reason, ytDiag))
 		_ = wgSlot.Close()
 	}
 	if len(probedSummaries) > 0 {
-		e.addLog("INFO", "youtube", fmt.Sprintf("WARP-AWG YouTube: проверено %d несущих (%s) — безрекламный GL не выпал", len(probedSummaries), strings.Join(probedSummaries, ", ")))
+		e.addLog("INFO", "youtube", fmt.Sprintf("WARP-AWG YouTube: проверено %d несущих (%s)", len(probedSummaries), strings.Join(probedSummaries, ", ")))
 	}
 	return false
 }

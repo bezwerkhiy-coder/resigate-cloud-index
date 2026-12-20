@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"sort"
 	"strings"
@@ -1954,15 +1955,14 @@ func verifyFullYouTubeTunnelWithGL(ctx context.Context, client *http.Client, exi
 // YouTube frontend + InnerTube / watch playback works AND strictly checks whether Google's own
 // INNERTUBE_CONTEXT_GL & adPlacements/playerAds/adSlots report zero ads while confirming >64KB CDN download.
 func verifyFullYouTubeTunnelWithGLDiag(ctx context.Context, client *http.Client, exitCC string) (latencyMs int, speedKbps int, adFreeVerified bool, googleGL string, diag string, ok bool) {
-	tWatch0 := time.Now()
-	watchHTML, err := fetchYouTubeWatchHTML(ctx, client, "dQw4w9WgXcQ")
+	watchHTML, watchTTFB, err := fetchYouTubeWatchHTMLWithTTFB(ctx, client, "dQw4w9WgXcQ")
 	var visitorData, cdnURL string
 	playable := false
 	geoAllowed := false
 	diag = "init"
 
 	if err == nil && len(watchHTML) >= 24576 {
-		latencyMs = maxInt(int(time.Since(tWatch0).Milliseconds()), 1)
+		latencyMs = watchTTFB
 		var adFreeFirst bool
 		playable, adFreeFirst, visitorData, googleGL, cdnURL = ParseYouTubeWatchAds(watchHTML)
 		googleGL = strings.ToUpper(strings.TrimSpace(googleGL))
@@ -2181,22 +2181,41 @@ func VerifyWatchNoAdsWithGL(ctx context.Context, client *http.Client) (reachable
 }
 
 func fetchYouTubeWatchHTML(ctx context.Context, client *http.Client, videoID string) ([]byte, error) {
-	wReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.youtube.com/watch?v="+videoID, nil)
+	body, _, err := fetchYouTubeWatchHTMLWithTTFB(ctx, client, videoID)
+	return body, err
+}
+
+// fetchYouTubeWatchHTMLWithTTFB fetches a YouTube watch page and reports HTTP TTFB
+// (GotFirstResponseByte) separately from the ~1.5 MB body transfer time.
+func fetchYouTubeWatchHTMLWithTTFB(ctx context.Context, client *http.Client, videoID string) ([]byte, int, error) {
+	t0 := time.Now()
+	var firstByteNano atomic.Int64
+	trace := &httptrace.ClientTrace{
+		GotFirstResponseByte: func() {
+			firstByteNano.CompareAndSwap(0, time.Now().UnixNano())
+		},
+	}
+	wReq, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodGet, "https://www.youtube.com/watch?v="+videoID, nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	wReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36")
 	wReq.Header.Set("Accept-Language", "en-US,en;q=0.9")
 	wReq.Header.Set("Cookie", "SOCS=CAESHAgBEhJnd3NfMjAyNTAxMDEtMF9SQzIaAmVuIAEaBgiA_MC9Bg; CONSENT=YES+cb; PREF=hl=en")
 	wResp, err := client.Do(wReq)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer wResp.Body.Close()
-	if wResp.StatusCode >= 400 {
-		return nil, fmt.Errorf("watch HTTP %d", wResp.StatusCode)
+	ttfbMs := maxInt(int(time.Since(t0).Milliseconds()), 1)
+	if fb := firstByteNano.Load(); fb > 0 {
+		ttfbMs = maxInt(int(time.Duration(fb-t0.UnixNano()).Milliseconds()), 1)
 	}
-	return io.ReadAll(io.LimitReader(wResp.Body, 1500*1024))
+	if wResp.StatusCode >= 400 {
+		return nil, ttfbMs, fmt.Errorf("watch HTTP %d", wResp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(wResp.Body, 1500*1024))
+	return body, ttfbMs, err
 }
 
 // ExtractYTInitialPlayerResponse locates and extracts the balanced ytInitialPlayerResponse JSON object
