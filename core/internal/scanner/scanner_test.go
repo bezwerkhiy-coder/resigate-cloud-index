@@ -153,6 +153,39 @@ func TestQualityCompositeScorePrefersFastLowPingNodes(t *testing.T) {
 		t.Fatalf("expected NL VPS with GL=RU to pass ad-free verification, got ok=%v af=%v gl=%q", okNL, afNL, glNL)
 	}
 
+	// Datacenter LOGIN_REQUIRED bot gate: accept ONLY when Google GL is explicitly unmonetized (RU/AL) AND zero ads present.
+	loginReqRU := strings.Repeat(" ", 25000) + `<html><script>var ytCfg={"INNERTUBE_CONTEXT_GL":"RU","visitorData":"CgtRU"};var ytInitialPlayerResponse = {"playabilityStatus":{"status":"LOGIN_REQUIRED"}};</script></html>`
+	loginReqRUAds := strings.Repeat(" ", 25000) + `<html><script>var ytCfg={"INNERTUBE_CONTEXT_GL":"RU","visitorData":"CgtRU"};var ytInitialPlayerResponse = {"playabilityStatus":{"status":"LOGIN_REQUIRED"},"adPlacements":[{"a":1}]};</script></html>`
+	loginReqDE := strings.Repeat(" ", 25000) + `<html><script>var ytCfg={"INNERTUBE_CONTEXT_GL":"DE","visitorData":"CgtDE"};var ytInitialPlayerResponse = {"playabilityStatus":{"status":"LOGIN_REQUIRED"}};</script></html>`
+	makeWatchClient := func(body string) *http.Client {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, "youtubei") {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"playabilityStatus":{"status":"LOGIN_REQUIRED"}}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(body))
+		}))
+		t.Cleanup(s.Close)
+		return &http.Client{
+			Timeout: 3 * time.Second,
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				u, _ := http.NewRequestWithContext(req.Context(), req.Method, s.URL+req.URL.RequestURI(), req.Body)
+				return s.Client().Do(u)
+			}),
+		}
+	}
+	if ok, af, gl := VerifyWatchNoAdsWithGL(context.Background(), makeWatchClient(loginReqRU)); !ok || !af || gl != "RU" {
+		t.Fatalf("expected LOGIN_REQUIRED + GL=RU (0 ads) to be accepted, got ok=%v af=%v gl=%q", ok, af, gl)
+	}
+	if ok, af, _ := VerifyWatchNoAdsWithGL(context.Background(), makeWatchClient(loginReqRUAds)); !ok || af {
+		t.Fatalf("expected LOGIN_REQUIRED + GL=RU WITH adPlacements to be rejected, got ok=%v af=%v", ok, af)
+	}
+	if ok, af, gl := VerifyWatchNoAdsWithGL(context.Background(), makeWatchClient(loginReqDE)); !ok || af || gl != "DE" {
+		t.Fatalf("expected LOGIN_REQUIRED + GL=DE to be rejected, got ok=%v af=%v gl=%q", ok, af, gl)
+	}
+
 	// Reject AL exit when Google GL returns newly removed BY or MD!
 	for _, removedGL := range []string{"DE", "BY", "MD"} {
 		badHTML := strings.Repeat(" ", 25000) + `<html><script>var ytCfg={"INNERTUBE_CONTEXT_GL":"` + removedGL + `"};var ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},"streamingData":{"formats":[{"url":"https://rr1.googlevideo.com/videoplayback?a=1"}]}};</script></html>`

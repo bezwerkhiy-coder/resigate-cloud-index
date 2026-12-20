@@ -186,7 +186,7 @@ func RunCommunityScan(ctx context.Context, cfg CommunityScanConfig, bl *catalog.
 	// spend time almost exclusively on live hosts while preserving Hysteria2/Trojan/Whitelist quotas.
 	if cfg.SYNPacingPerSec == 0 && len(ordered) > 30 {
 		prePool := selectProtocolQuotaCandidates(ordered, cfg.MaxProbes*3, cfg.PreferTCP)
-		ordered = preFilterReachableTCP(ctx, prePool, cfg.MaxProbes*2, min(cfg.Concurrency*4, 24), bl)
+		ordered = preFilterReachableTCP(ctx, prePool, cfg.MaxProbes*2, min(cfg.Concurrency*4, 32), bl)
 	}
 	ordered = selectProtocolQuotaCandidates(ordered, cfg.MaxProbes, cfg.PreferTCP)
 
@@ -703,6 +703,18 @@ func waitWhilePaused(ctx context.Context, shouldPause func() bool) bool {
 	return ctx.Err() == nil
 }
 
+// PreFilterReachableTCP swiftly removes dead TCP endpoints while keeping Hysteria2/priority entries
+// and balancing protocol representation so fast Cloudflare ports never crowd out direct VPS nodes.
+func PreFilterReachableTCP(
+	ctx context.Context,
+	cands []catalog.ProxyCandidate,
+	want int,
+	workers int,
+	bl *catalog.Blacklist,
+) []catalog.ProxyCandidate {
+	return preFilterReachableTCP(ctx, cands, want, workers, bl)
+}
+
 func preFilterReachableTCP(
 	ctx context.Context,
 	cands []catalog.ProxyCandidate,
@@ -731,7 +743,7 @@ func preFilterReachableTCP(
 	if len(tcpCands) == 0 {
 		return passThrough
 	}
-	preCtx, preCancel := context.WithTimeout(ctx, 4500*time.Millisecond)
+	preCtx, preCancel := context.WithTimeout(ctx, 7500*time.Millisecond)
 	defer preCancel()
 
 	type tcpHit struct {
@@ -782,10 +794,36 @@ func preFilterReachableTCP(
 	sort.SliceStable(hits, func(i, j int) bool {
 		return hits[i].pingMs < hits[j].pingMs
 	})
+	// Interleave TCP-open hits by protocol bucket (vless / trojan / wl / other) so fast Cloudflare
+	// anycast TCP ports cannot crowd out direct VPS REALITY or Trojan endpoints.
+	buckets := make([][]catalog.ProxyCandidate, 4)
+	for _, h := range hits {
+		switch {
+		case h.cand.WhitelistFeed:
+			buckets[2] = append(buckets[2], h.cand)
+		case h.cand.Protocol == "trojan" || h.cand.Protocol == "webtunnel":
+			buckets[1] = append(buckets[1], h.cand)
+		case h.cand.Protocol == "vless":
+			buckets[0] = append(buckets[0], h.cand)
+		default:
+			buckets[3] = append(buckets[3], h.cand)
+		}
+	}
 	out := make([]catalog.ProxyCandidate, 0, len(passThrough)+len(hits))
 	out = append(out, passThrough...)
-	for _, h := range hits {
-		out = append(out, h.cand)
+	var pos [4]int
+	for {
+		progressed := false
+		for i := 0; i < 4; i++ {
+			if pos[i] < len(buckets[i]) {
+				out = append(out, buckets[i][pos[i]])
+				pos[i]++
+				progressed = true
+			}
+		}
+		if !progressed {
+			break
+		}
 	}
 	return out
 }

@@ -51,6 +51,25 @@ var DefaultRUWhitelistFeedURLs = []string{
 	"https://warp-gen.cyb-portal.org/CP-042",
 }
 
+// ShadowYouTubeFeed defines an isolated country-specific feed used strictly for Shadow #99
+// ad-free YouTube verification (NEVER merged into general pool catalogs or community_cache.json).
+type ShadowYouTubeFeed struct {
+	URL         string
+	CountryHint string
+}
+
+// DefaultShadowYouTubeFeeds lists isolated country-specific feeds targeting unmonetized YouTube regions.
+var DefaultShadowYouTubeFeeds = []ShadowYouTubeFeed{
+	{
+		URL:         "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/Russia.txt",
+		CountryHint: "RU",
+	},
+	{
+		URL:         "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/Albania.txt",
+		CountryHint: "AL",
+	},
+}
+
 // UserSubscription configures a user-supplied subscription URL (Plain/Base64/Clash/Sing-box).
 type UserSubscription struct {
 	ID          string `json:"id"`

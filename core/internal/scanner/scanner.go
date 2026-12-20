@@ -1991,14 +1991,25 @@ func verifyFullYouTubeTunnelWithGL(ctx context.Context, client *http.Client, exi
 		return 0, 0, false, googleGL, false
 	}
 
-	// If watch page hit a consent gate (!playable), check TVHTML5 explicitly ONLY when Google GL
-	// was already verified unmonetized OR exitCC is in noAdsYouTubeCountries (never trust CF/NL with empty GL!).
+	// If watch page hit a consent/bot gate (!playable) with zero adPlacements, check TVHTML5 explicitly ONLY
+	// when Google GL was already verified unmonetized OR exitCC is in noAdsYouTubeCountries (never trust CF/NL with empty GL!).
 	if !playable && geoAllowed && ((googleGL != "" && split.IsNoAdsYouTubeCountry(googleGL)) || (googleGL == "" && split.IsNoAdsYouTubeCountry(exitCC))) {
 		tvAds, tvOK := checkTVHTML5PlayerAds(ctx, client, "dQw4w9WgXcQ", visitorData)
-		if tvOK && !tvAds {
-			if tvAds2, tvOK2 := checkTVHTML5PlayerAds(ctx, client, "kJQP7kiw5Fk", visitorData); tvOK2 && !tvAds2 {
-				adFreeVerified = true
-			} else if !tvOK2 {
+		if tvOK {
+			if !tvAds {
+				if tvAds2, tvOK2 := checkTVHTML5PlayerAds(ctx, client, "kJQP7kiw5Fk", visitorData); tvOK2 && !tvAds2 {
+					adFreeVerified = true
+				} else if !tvOK2 {
+					adFreeVerified = true
+				}
+			} else {
+				adFreeVerified = false
+			}
+		} else if googleGL != "" && split.IsNoAdsYouTubeCountry(googleGL) && len(watchHTML) >= 24576 {
+			// Anonymous VPS IP hit LOGIN_REQUIRED bot gate on InnerTube too; accept only if Google's own /watch
+			// HTML explicitly reported an unmonetized INNERTUBE_CONTEXT_GL AND contained zero ad structures.
+			_, watchHasAds := HasYouTubePlayerAds(ExtractYTInitialPlayerResponse(watchHTML))
+			if !watchHasAds {
 				adFreeVerified = true
 			}
 		}
@@ -2062,7 +2073,14 @@ func VerifyWatchNoAdsWithGL(ctx context.Context, client *http.Client) (reachable
 	}
 	if !playable {
 		tvAds, tvOK := checkTVHTML5PlayerAds(ctx, client, "dQw4w9WgXcQ", visitorData)
-		return true, tvOK && !tvAds, gl
+		if tvOK {
+			return true, !tvAds, gl
+		}
+		if gl != "" && split.IsNoAdsYouTubeCountry(gl) {
+			_, watchHasAds := HasYouTubePlayerAds(ExtractYTInitialPlayerResponse(html))
+			return true, !watchHasAds, gl
+		}
+		return true, false, gl
 	}
 	return true, af, gl
 }

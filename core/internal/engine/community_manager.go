@@ -21,7 +21,7 @@ import (
 
 const (
 	communityCacheMaxAge   = 6 * time.Hour
-	communityCacheMaxKeep  = 80
+	communityCacheMaxKeep  = 150
 	badProxyCacheMaxAge    = 6 * time.Hour
 	badProxyCacheMaxKeep   = 1024
 )
@@ -107,18 +107,21 @@ func (e *Engine) fastBootstrapCloudCommunity(rootCtx context.Context, cfg Config
 			e.mu.RUnlock()
 		}
 	}
-	maxProbes := 16
-	maxAlive := 4
-	conc := 3
+	maxProbes := 48
+	maxAlive := 18
+	conc := 6
+	bootTimeout := 40 * time.Second
 	synPace := 0
 	if cfg.LowRAMMode {
-		maxProbes = 10
-		maxAlive = 3
-		conc = 2
+		maxProbes = 20
+		maxAlive = 8
+		conc = 3
+		bootTimeout = 30 * time.Second
 	} else if effProf == "cellular" {
-		maxProbes = 10
-		maxAlive = 3
+		maxProbes = 18
+		maxAlive = 6
 		conc = 2
+		bootTimeout = 30 * time.Second
 		if cfg.NewTspuBypass {
 			conc = 1
 			synPace = 4
@@ -137,7 +140,7 @@ func (e *Engine) fastBootstrapCloudCommunity(rootCtx context.Context, cfg Config
 		if len(idxURIs) > maxProbes {
 			idxURIs = idxURIs[:maxProbes]
 		}
-		scanCtx, cancel := context.WithTimeout(rootCtx, 25*time.Second)
+		scanCtx, cancel := context.WithTimeout(rootCtx, bootTimeout)
 		var stats scanner.CommunityScanStats
 		verified, stats = scanner.RunCommunityScan(scanCtx, scanner.CommunityScanConfig{
 			Candidates:        idxURIs,
@@ -148,6 +151,7 @@ func (e *Engine) fastBootstrapCloudCommunity(rootCtx context.Context, cfg Config
 			SYNPacingPerSec:   synPace,
 			PreferTCP:         preferTCP,
 			MinCommunityKbps:  350,
+			FastCommunityMode: true,
 			SkipOracles:       !cfg.EnableOracleCheck,
 			ShouldPause: func() bool {
 				return !e.deviceOnline.Load()
@@ -395,9 +399,13 @@ func (e *Engine) runSingleCommunitySweep(ctx context.Context, cfg Config, wantPu
 			if curP.IsSpeedTestRunning() {
 				return true
 			}
-			// Only yield to active video playback once we already discovered >=2 live community nodes,
-			// so opening YouTube right after VPN start never freezes the initial discovery sweep indefinitely.
-			if curP.IsVideoStreamActive() && e.communityAlive.Load() >= 2 {
+			// Only yield to active video playback once we already discovered enough live community nodes
+			// so opening YouTube right after VPN start never starves discovery at 0 probed.
+			pauseAliveThreshold := int32(12)
+			if cfg.LowRAMMode || effProf == "cellular" {
+				pauseAliveThreshold = 6
+			}
+			if curP.IsVideoStreamActive() && e.communityAlive.Load() >= pauseAliveThreshold {
 				return true
 			}
 		}
@@ -654,19 +662,22 @@ func (e *Engine) runSingleCommunitySweep(ctx context.Context, cfg Config, wantPu
 	}
 
 	// Tune concurrency & probe caps strictly by device/carrier profile so battery, RAM, and CGNAT stay safe
-	// while Wi-Fi sweeps complete cleanly in ~30-50s instead of stalling for 5+ minutes.
-	conc := 8
-	maxProbes := 160
-	maxAlive := 20
+	// while Wi-Fi sweeps discover a wide pool of live VLESS / HY2 / Trojan relays cleanly.
+	conc := 10
+	maxProbes := 320
+	maxAlive := 45
+	sweepTimeout := 150 * time.Second
 	synPace := 0
 	if cfg.LowRAMMode {
 		conc = 3
-		maxProbes = 80
-		maxAlive = 10
+		maxProbes = 100
+		maxAlive = 14
+		sweepTimeout = 90 * time.Second
 	} else if effProf == "cellular" {
 		conc = 2
-		maxProbes = 90
-		maxAlive = 10
+		maxProbes = 100
+		maxAlive = 12
+		sweepTimeout = 90 * time.Second
 		if cfg.NewTspuBypass {
 			conc = 1
 			synPace = 4
@@ -690,7 +701,7 @@ func (e *Engine) runSingleCommunitySweep(ctx context.Context, cfg Config, wantPu
 	aliveBySource := make(map[string]int)
 	bestBySource := make(map[string]string)
 
-	sweepCtx, sweepCancel := context.WithTimeout(ctx, 90*time.Second)
+	sweepCtx, sweepCancel := context.WithTimeout(ctx, sweepTimeout)
 	verified, stats := scanner.RunCommunityScan(sweepCtx, scanner.CommunityScanConfig{
 		Candidates:        allCands,
 		ExcludedCountries: cfg.Filter.ExcludedCountries,
@@ -989,9 +1000,13 @@ func (e *Engine) saveCommunityWarmCandidates(cfg Config, nodes []scanner.ProbedN
 	}
 }
 
-// connectModularProbedNode dials a VLESS / Hysteria2 / WebTunnel ProbedNode on user tap
-// and attaches it cleanly into the pool via AttachExternalSlot.
+// connectModularProbedNode dials a VLESS / Hysteria2 / WebTunnel / Trojan ProbedNode on user tap
+// and attaches it cleanly as the primary slot via AttachManualSlot.
 func (e *Engine) connectModularProbedNode(ctx context.Context, p *pool.Pool, n scanner.ProbedNode) error {
+	if p.SelectSlotByExitOrEndpoint(n.ExitIP) || p.SelectSlotByExitOrEndpoint(n.Candidate.Endpoint()) {
+		e.addLog("INFO", "engine", fmt.Sprintf("Выбран активный слот %s %s (%s)", n.Candidate.Proto, n.ExitIP, n.ExitCountryCC))
+		return nil
+	}
 	dCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	slot, _, _, _, err := scanner.DialProxyTransportSlotWithOptions(dCtx, n.Candidate.ProxyURI, !n.Candidate.IsCustom)
@@ -1002,11 +1017,12 @@ func (e *Engine) connectModularProbedNode(ctx context.Context, p *pool.Pool, n s
 		_ = slot.Close()
 		return fmt.Errorf("узел %s не отвечает: %w", n.Candidate.Proto, herr)
 	}
-	if !p.AttachExternalSlot(n, slot, true) {
+	slotIdx := p.AttachManualSlot(n, slot)
+	if slotIdx < 0 {
 		_ = slot.Close()
-		return fmt.Errorf("пул занят — освободите слот и повторите")
+		return fmt.Errorf("не удалось подключить узел %s", n.Candidate.Proto)
 	}
-	e.addLog("INFO", "engine", fmt.Sprintf("Подключён узел %s %s (%s)", n.Candidate.Proto, n.ExitIP, n.ExitCountryCC))
+	e.addLog("INFO", "engine", fmt.Sprintf("Подключён узел %s %s (%s) → слот #%d", n.Candidate.Proto, n.ExitIP, n.ExitCountryCC, slotIdx+1))
 	return nil
 }
 
@@ -1109,7 +1125,7 @@ func extractIndexCommunityCandidates(idx *catalog.SignedIndexV1, excludedCountri
 			continue
 		}
 		cc := strings.ToUpper(strings.TrimSpace(n.CC))
-		if excl[cc] {
+		if excl[cc] || cc == "RU" {
 			continue
 		}
 		uris = append(uris, rawURI)

@@ -35,6 +35,7 @@ import (
 // Config is the complete JSON-serializable runtime configuration passed from Android UI or CLI.
 type Config struct {
 	DataDir            string                `json:"dataDir"`
+	LogDir             string                `json:"logDir,omitempty"`
 	GatewayPort        int                   `json:"gatewayPort"`        // default 17890
 	SlotBasePort       int                   `json:"slotBasePort"`       // default 17891 (17891..17898)
 	AllowLANShare      bool                  `json:"allowLanShare"`      // bind 0.0.0.0:17890 instead of 127.0.0.1:17890
@@ -550,6 +551,8 @@ type Engine struct {
 	indexShadowYTOvpn    []catalog.Candidate
 	indexShadowYTProxies []catalog.ProxyCandidate
 	shadowFeedProxyURIs  []catalog.ProxyCandidate
+	shadowFeedFetchedUnix atomic.Int64
+	shadowFeedFetching   atomic.Bool
 	indexWarpEndpoints   []string
 	rawCommVLESS        atomic.Int32
 	rawCommHY2          atomic.Int32
@@ -561,8 +564,9 @@ type Engine struct {
 	probedNodesUIHead *scanner.ProbedNode
 	scanProgress      scanner.ProgressEvent
 
-	logMu sync.Mutex
-	logs  []LogLine
+	logMu   sync.Mutex
+	logs    []LogLine
+	coreLog atomic.Pointer[rollingCoreLogger]
 
 	txPerSec uint64
 	rxPerSec uint64
@@ -660,6 +664,9 @@ func (e *Engine) addLog(level, component, msg string) {
 		e.logs = append(e.logs, entry)
 	}
 	e.logMu.Unlock()
+	if cl := e.coreLog.Load(); cl != nil {
+		cl.Append(entry)
+	}
 	emitPlatformLog(level, component, msg)
 }
 
@@ -694,6 +701,16 @@ func (e *Engine) Start(cfg Config) error {
 	cfg = normalizeConfig(cfg)
 	if cfg.DataDir != "" {
 		cfg.Filter.CachePath = filepath.Join(cfg.DataDir, "catalog_cache.csv")
+	}
+	logDir := strings.TrimSpace(cfg.LogDir)
+	if logDir == "" {
+		logDir = cfg.DataDir
+	}
+	if prevCL := e.coreLog.Swap(newRollingCoreLogger(logDir, coreLogMaxBytes, cfg.Filter.UserSubscriptions)); prevCL != nil {
+		prevCL.Close()
+	}
+	if cl := e.coreLog.Load(); cl != nil {
+		cl.AppendBanner("=== ResiGate session start ===")
 	}
 	e.cfg = cfg
 
@@ -782,6 +799,20 @@ func (e *Engine) Start(cfg Config) error {
 		},
 		OnZeroHealthy: func() {
 			go e.recoverFromZeroHealthySlots()
+		},
+		DialProxyFn: func(dCtx context.Context, node scanner.ProbedNode) (transport.TransportSlot, error) {
+			slot, _, _, _, err := scanner.DialProxyTransportSlotWithOptions(dCtx, node.Candidate.ProxyURI, !node.Candidate.IsCustom)
+			if err != nil {
+				return nil, err
+			}
+			pCtx, pCancel := context.WithTimeout(dCtx, 4*time.Second)
+			_, herr := slot.ProbeHealth(pCtx, dnsAddrs)
+			pCancel()
+			if herr != nil {
+				_ = slot.Close()
+				return nil, herr
+			}
+			return slot, nil
 		},
 	})
 	gw = gateway.New(gateway.Config{
@@ -1136,6 +1167,11 @@ func (e *Engine) UpdateConfig(cfg Config) error {
 	prevWGs := strings.Join(e.cfg.Filter.CustomWireGuardConfs, "|")
 	nextWGs := strings.Join(cfg.Filter.CustomWireGuardConfs, "|")
 	filterChanged := filterOptionsChanged(e.cfg.Filter, cfg.Filter)
+	if subsChanged {
+		if cl := e.coreLog.Load(); cl != nil {
+			cl.SetSubscriptions(cfg.Filter.UserSubscriptions)
+		}
+	}
 	e.cfg = cfg
 	effProf := strings.ToLower(strings.TrimSpace(cfg.DeviceProfile))
 	if effProf != "tv" {
@@ -1878,7 +1914,7 @@ func capNodesCountryFair(sorted []scanner.ProbedNode, maxTotal, minPerCountry in
 
 	// Pass 1: Reserve custom, WARP, and capped quotas of VLESS / Hysteria2 / Extra (Trojan/Relay)
 	// so Tier="FAST" community nodes survive even when 250+ GOLD/SILVER OpenVPN nodes exist.
-	vlessCap, hy2Cap, extraCap := 80, 60, 40
+	vlessCap, hy2Cap, extraCap := 120, 80, 50
 	if maxTotal < 250 {
 		vlessCap, hy2Cap, extraCap = maxTotal/5, maxTotal/6, maxTotal/8
 	}
@@ -2016,7 +2052,7 @@ func (e *Engine) saveWarmNodes(cfg Config, nodes []scanner.ProbedNode) {
 		}
 		return scanner.QualityCompositeScore(filtered[i]) > scanner.QualityCompositeScore(filtered[j])
 	})
-	filtered = capNodesCountryFair(filtered, 180, 3)
+	filtered = capNodesCountryFair(filtered, 260, 3)
 	raw, err := json.Marshal(filtered)
 	if err != nil {
 		return
@@ -3321,7 +3357,7 @@ func (e *Engine) ConnectProbedNode(nodeID string) error {
 		return errors.New("пул не запущен")
 	}
 	for _, n := range probed {
-		if n.Candidate.ID == nodeID || n.ExitIP == nodeID {
+		if n.Candidate.ID == nodeID || n.ExitIP == nodeID || n.Candidate.Endpoint() == nodeID {
 			if strings.TrimSpace(n.Candidate.ProxyURI) != "" {
 				e.mu.RLock()
 				engCtx := e.ctx
@@ -4162,6 +4198,9 @@ func (e *Engine) Stop() {
 		rel.Save()
 	}
 	e.addLog("INFO", "engine", "Ядро ResiGate остановлено")
+	if cl := e.coreLog.Swap(nil); cl != nil {
+		cl.Close()
+	}
 	runtime.GC()
 	debug.FreeOSMemory()
 }
@@ -5751,7 +5790,48 @@ func (e *Engine) collectShadowYouTubeCandidates(cfg Config) ([]catalog.Candidate
 	feedShProxies := append([]catalog.ProxyCandidate(nil), e.shadowFeedProxyURIs...)
 	idxComm := append([]catalog.ProxyCandidate(nil), e.indexCommunityURIs...)
 	probed := append([]scanner.ProbedNode(nil), e.probedNodes...)
+	p := e.pool
 	e.mu.RUnlock()
+
+	// Lazy-fetch isolated country-specific RU/AL Shadow YouTube feeds (30m cache, NEVER stored in probedNodes
+	// or community_cache.json) when cloud index and community scan have <6 unmonetized candidates.
+	if len(idxShProxies)+len(feedShProxies) < 6 && time.Now().Unix()-e.shadowFeedFetchedUnix.Load() >= 1800 &&
+		e.shadowFeedFetching.CompareAndSwap(false, true) {
+		var fetched []catalog.ProxyCandidate
+		var dialFn func(context.Context, string, string) (net.Conn, error)
+		if p != nil {
+			dialFn = poolDialHost(p, "raw.githubusercontent.com")
+		}
+		for _, feed := range catalog.DefaultShadowYouTubeFeeds {
+			fCtx, fCancel := context.WithTimeout(context.Background(), 6*time.Second)
+			body, _, ferr := catalog.FetchSubscription(fCtx, feed.URL, dialFn)
+			fCancel()
+			if ferr != nil || len(body) == 0 {
+				continue
+			}
+			parsed, _ := catalog.ParseSubscriptionPayload(body, "shadow_yt_feed", false, false)
+			for i := range parsed {
+				parsed[i].CountryHint = feed.CountryHint
+				parsed[i].SourceName = "shadow_yt_feed"
+				fetched = append(fetched, parsed[i])
+				if len(fetched) >= 60 {
+					break
+				}
+			}
+			if len(fetched) >= 60 {
+				break
+			}
+		}
+		e.shadowFeedFetchedUnix.Store(time.Now().Unix())
+		if len(fetched) > 0 {
+			e.mu.Lock()
+			e.shadowFeedProxyURIs = append([]catalog.ProxyCandidate(nil), fetched...)
+			e.mu.Unlock()
+			feedShProxies = fetched
+			e.addLog("INFO", "youtube", fmt.Sprintf("Загружен изолированный RU/AL фид для Shadow #99: %d кандидатов", len(fetched)))
+		}
+		e.shadowFeedFetching.Store(false)
+	}
 
 	seen := make(map[string]struct{}, 128)
 	var proxiesOut []catalog.ProxyCandidate
@@ -6023,14 +6103,23 @@ func (e *Engine) tryFallbackWarpYouTubeHunt(
 	hardFloor := shadowCacheHardFloorKbps(effProf)
 	maxPing := maxHealthyAdFreeShadowPingMs(bestMain)
 
+	var probedSummaries []string
 	for _, carrierIdx := range carriers {
 		if ctx.Err() != nil {
 			return false
+		}
+		carrierCC := "??"
+		for _, st := range states {
+			if st.Index == carrierIdx && st.CountryCode != "" {
+				carrierCC = st.CountryCode
+				break
+			}
 		}
 		cCtx, cCancel := context.WithTimeout(ctx, 10*time.Second)
 		wgSlot, wProbe := transport.ProbeWarpAWGViaDialer(cCtx, acc, dnsAddrs, poolSingleSlotDial(p, carrierIdx))
 		cCancel()
 		if wgSlot == nil || wProbe.Mode != transport.WarpPathAWG {
+			probedSummaries = append(probedSummaries, fmt.Sprintf("#%d(%s)=dial_err", carrierIdx+1, carrierCC))
 			continue
 		}
 		vCtx, vCancel := context.WithTimeout(ctx, 10*time.Second)
@@ -6041,7 +6130,14 @@ func (e *Engine) tryFallbackWarpYouTubeHunt(
 				return true
 			}
 		}
+		if gl == "" {
+			gl = "?"
+		}
+		probedSummaries = append(probedSummaries, fmt.Sprintf("#%d(%s)→GL=%s(ok=%v,af=%v,%dkbps)", carrierIdx+1, carrierCC, gl, ok, af, kbps))
 		_ = wgSlot.Close()
+	}
+	if len(probedSummaries) > 0 {
+		e.addLog("INFO", "youtube", fmt.Sprintf("WARP-AWG YouTube: проверено %d несущих (%s) — безрекламный GL не выпал", len(probedSummaries), strings.Join(probedSummaries, ", ")))
 	}
 	return false
 }
@@ -6343,14 +6439,17 @@ func (e *Engine) ExportSanitizedDiagnostics() map[string]any {
 		l.Message = sanitizeDiagnosticText(l.Message)
 		logsSlice = append(logsSlice, l)
 	}
-	for _, sub := range cfg.Filter.UserSubscriptions {
-		if u := strings.TrimSpace(sub.URL); u != "" {
-			for i := range logsSlice {
-				logsSlice[i].Message = strings.ReplaceAll(logsSlice[i].Message, u, "[SUBSCRIPTION_URL_REDACTED]")
-			}
-		}
+	for i := range logsSlice {
+		logsSlice[i].Message = redactSubscriptionURLs(logsSlice[i].Message, cfg.Filter.UserSubscriptions)
 	}
 	e.logMu.Unlock()
+
+	persistentPath := ""
+	var persistentTail []string
+	if cl := e.coreLog.Load(); cl != nil {
+		persistentPath = cl.Path()
+		persistentTail = cl.ReadTailLines(250)
+	}
 
 	return map[string]any{
 		"generatedAtUnix":  time.Now().Unix(),
@@ -6374,7 +6473,9 @@ func (e *Engine) ExportSanitizedDiagnostics() map[string]any {
 		"dpiStrategy":      ovpn.GlobalSoftEtherCircular().NetworkWinner(),
 		"netProbe":         netProbe,
 		"chameleonStats":   chStats,
-		"slots":            slotsOut,
-		"logs":             logsSlice,
+		"slots":             slotsOut,
+		"logs":              logsSlice,
+		"persistentLogPath": persistentPath,
+		"persistentLogTail": persistentTail,
 	}
 }

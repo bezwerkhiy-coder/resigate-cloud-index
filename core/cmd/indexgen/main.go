@@ -313,7 +313,7 @@ func main() {
 			}
 		}
 		if *probe && *probeYTAdFree && *maxYTAdFree > 0 {
-			ytCtx, ytCancel := context.WithTimeout(context.Background(), 80*time.Second)
+			ytCtx, ytCancel := context.WithTimeout(context.Background(), 110*time.Second)
 			ytNodes := probeIndexAdFreeYouTubeNodes(ytCtx, allCommCands, fastEUCommCands, *maxYTAdFree, *concurrency)
 			ytCancel()
 			mergedCount := mergeAdFreeYouTubeNodes(idx, ytNodes, *maxYTAdFree)
@@ -435,9 +435,66 @@ func probeIndexAdFreeYouTubeNodes(
 		ovpnCands = ovpnCands[:30]
 	}
 
-	// Collect likely unmonetized/RU-hinted community proxies + up to 35 fast general EU community nodes.
+	// Collect isolated unmonetized country-specific Shadow YouTube feeds (NEVER mixed into main index catalog!).
+	var shadowFeedCands []catalog.ProxyCandidate
+	var sfMu sync.Mutex
+	var sfWG sync.WaitGroup
+	for _, feed := range catalog.DefaultShadowYouTubeFeeds {
+		sfWG.Add(1)
+		go func(f catalog.ShadowYouTubeFeed) {
+			defer sfWG.Done()
+			fCtx, fCancel := context.WithTimeout(ctx, 8*time.Second)
+			body, _, ferr := catalog.FetchSubscription(fCtx, f.URL, nil)
+			fCancel()
+			if ferr != nil || len(body) == 0 {
+				return
+			}
+			parsed, _ := catalog.ParseSubscriptionPayload(body, "shadow_yt_feed", false, false)
+			if len(parsed) == 0 {
+				return
+			}
+			for i := range parsed {
+				parsed[i].CountryHint = f.CountryHint
+				parsed[i].SourceName = "shadow_yt_feed"
+			}
+			sfMu.Lock()
+			shadowFeedCands = append(shadowFeedCands, parsed...)
+			sfMu.Unlock()
+		}(feed)
+	}
+	sfWG.Wait()
+
+	// Pre-filter unmonetized/RU-hinted candidates via fast TCP reachability before spending TLS/YouTube budget.
+	var rawUnmonetized []catalog.ProxyCandidate
+	seenRaw := make(map[string]struct{}, 256)
+	addRaw := func(pc catalog.ProxyCandidate) {
+		k := strings.ToLower(pc.Protocol) + ":" + strings.ToLower(pc.Host) + ":" + fmt.Sprintf("%d", pc.Port)
+		if _, dup := seenRaw[k]; dup {
+			return
+		}
+		seenRaw[k] = struct{}{}
+		rawUnmonetized = append(rawUnmonetized, pc)
+	}
+	for _, c := range shadowFeedCands {
+		addRaw(c)
+	}
+	for _, c := range allCommCands {
+		if ok, cc := scanner.IsLikelyAdFreeProxyCandidate(c); ok {
+			if cc != "" {
+				c.CountryHint = cc
+			}
+			addRaw(c)
+			if len(rawUnmonetized) >= 240 {
+				break
+			}
+		}
+	}
+	tcpLiveUnmonetized := scanner.PreFilterReachableTCP(ctx, rawUnmonetized, 120, 32, nil)
+
+	// Build interleaved priority queue: already-verified-live fastEUCommCands interleaved with TCP-live RU/AL proxies
+	// so live tunnels are NEVER buried behind dead raw endpoints!
 	var proxyQueue []catalog.ProxyCandidate
-	seenProxy := make(map[string]struct{}, 128)
+	seenProxy := make(map[string]struct{}, 192)
 	addProxy := func(pc catalog.ProxyCandidate) {
 		k := strings.ToLower(pc.Protocol) + ":" + strings.ToLower(pc.Host) + ":" + fmt.Sprintf("%d", pc.Port)
 		if _, dup := seenProxy[k]; dup {
@@ -446,20 +503,16 @@ func probeIndexAdFreeYouTubeNodes(
 		seenProxy[k] = struct{}{}
 		proxyQueue = append(proxyQueue, pc)
 	}
-	for _, c := range allCommCands {
-		if ok, cc := scanner.IsLikelyAdFreeProxyCandidate(c); ok {
-			if cc != "" {
-				c.CountryHint = cc
-			}
-			addProxy(c)
-			if len(proxyQueue) >= 80 {
-				break
-			}
+	for i := 0; i < len(fastEUCommCands) || i < len(tcpLiveUnmonetized); i++ {
+		if i < len(fastEUCommCands) {
+			addProxy(fastEUCommCands[i])
+		}
+		if i < len(tcpLiveUnmonetized) {
+			addProxy(tcpLiveUnmonetized[i])
 		}
 	}
-	for _, c := range fastEUCommCands {
-		addProxy(c)
-	}
+	fmt.Printf("youtube ad-free queue: shadowFeed=%d rawUnmon=%d tcpLive=%d fastEU=%d ovpn=%d\n",
+		len(shadowFeedCands), len(rawUnmonetized), len(tcpLiveUnmonetized), len(fastEUCommCands), len(ovpnCands))
 
 	type workItem struct {
 		ovpn  *catalog.Candidate
@@ -479,8 +532,8 @@ func probeIndexAdFreeYouTubeNodes(
 	}
 
 	workers := concurrency
-	if workers <= 0 || workers > 12 {
-		workers = 12
+	if workers <= 0 || workers > 16 {
+		workers = 16
 	}
 	if workers > len(items) {
 		workers = len(items)

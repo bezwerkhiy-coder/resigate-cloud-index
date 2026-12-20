@@ -26,13 +26,17 @@ import (
 	"golang.org/x/net/http2"
 )
 
-// TrojanConfig stores parsed trojan:// URI fields (TLS/uTLS over TCP, WebSocket, or gRPC).
+// TrojanConfig stores parsed trojan:// URI fields (TLS/REALITY/uTLS over TCP, WebSocket, or gRPC).
 type TrojanConfig struct {
 	Password      string
 	PasswordHash  [56]byte // hex(SHA-224(password))
 	Host          string
 	Port          int
 	SNI           string
+	Security      string // tls | reality
+	PublicKey     [32]byte
+	ShortID       []byte
+	ALPN          []string
 	Fingerprint   string
 	TransportType string // tcp | ws | grpc
 	Path          string
@@ -46,6 +50,7 @@ type TrojanConfig struct {
 // ParseTrojanURI parses standard trojan:// share links into TrojanConfig.
 func ParseTrojanURI(raw string) (*TrojanConfig, error) {
 	clean := strings.TrimSpace(raw)
+	clean = strings.ReplaceAll(clean, "&amp;", "&")
 	if !strings.HasPrefix(strings.ToLower(clean), "trojan://") {
 		return nil, errors.New("expected trojan:// scheme")
 	}
@@ -69,40 +74,104 @@ func ParseTrojanURI(raw string) (*TrojanConfig, error) {
 	if err != nil || port <= 0 || port > 65535 || host == "" {
 		return nil, errors.New("trojan: invalid host or port")
 	}
-	q := u.Query()
-	tt := strings.ToLower(strings.TrimSpace(q.Get("type")))
+	qRaw := u.Query()
+	qLower := make(map[string]string, len(qRaw))
+	for k, vals := range qRaw {
+		if len(vals) > 0 {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if _, exists := qLower[lk]; !exists {
+				qLower[lk] = strings.TrimSpace(vals[0])
+			}
+		}
+	}
+	qGet := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := qLower[strings.ToLower(k)]; ok && v != "" {
+				return v
+			}
+		}
+		return ""
+	}
+	sec := strings.ToLower(qGet("security"))
+	if sec == "" {
+		sec = "tls"
+	}
+	if sec != "tls" && sec != "reality" {
+		return nil, fmt.Errorf("trojan: unsupported security %q", sec)
+	}
+	var pubKey [32]byte
+	var shortID []byte
+	if sec == "reality" {
+		pbk := qGet("pbk")
+		if pbk == "" {
+			return nil, errors.New("trojan: reality missing pbk")
+		}
+		rawKey, derr := decodeFlexibleBase64(pbk)
+		if derr != nil || len(rawKey) != 32 {
+			return nil, errors.New("trojan: invalid reality pbk")
+		}
+		copy(pubKey[:], rawKey)
+		if sidStr := qGet("sid"); sidStr != "" {
+			if dec, herr := hex.DecodeString(sidStr); herr == nil && len(dec) <= 8 {
+				shortID = dec
+			}
+		}
+	}
+	tt := strings.ToLower(qGet("type"))
 	switch tt {
-	case "", "raw":
+	case "", "raw", "none":
 		tt = "tcp"
 	case "tcp", "ws", "grpc":
 	default:
 		return nil, fmt.Errorf("trojan: unsupported transport type %q", tt)
 	}
-	sni := strings.TrimSpace(q.Get("sni"))
-	if sni == "" {
-		sni = strings.TrimSpace(q.Get("peer"))
-	}
+	sni := qGet("sni", "peer")
 	if sni == "" {
 		sni = host
 	}
-	fp := strings.ToLower(strings.TrimSpace(q.Get("fp")))
+	fp := strings.ToLower(qGet("fp"))
 	if fp == "" {
 		fp = "chrome"
 	}
-	path := strings.TrimSpace(q.Get("path"))
+	path := qGet("path")
+	if path != "" {
+		if unesc, uerr := url.PathUnescape(path); uerr == nil && unesc != "" {
+			path = unesc
+		}
+		if qIdx := strings.IndexByte(path, '?'); qIdx >= 0 {
+			if strings.Contains(strings.ToLower(path[qIdx+1:]), "ed=") {
+				path = path[:qIdx]
+			}
+		}
+		if path != "" && !strings.HasPrefix(path, "/") {
+			path = "/" + path
+		}
+		if strings.ContainsAny(path, " \t\r\n") {
+			path = strings.Fields(path)[0]
+		}
+	}
 	if path == "" {
 		path = "/"
 	}
-	svc := strings.TrimSpace(q.Get("serviceName"))
+	svc := qGet("serviceName")
 	if svc == "" && tt == "grpc" {
 		svc = strings.TrimPrefix(path, "/")
 	}
-	hostHdr := strings.TrimSpace(q.Get("host"))
-	if hostHdr == "" {
+	hostHdr := qGet("host")
+	if hostHdr == "" || strings.HasPrefix(hostHdr, "/") || strings.ContainsAny(hostHdr, " \t\r\n") {
 		hostHdr = sni
 	}
-	insec := q.Get("allowInsecure") == "1" || strings.EqualFold(q.Get("allowInsecure"), "true") ||
-		q.Get("insecure") == "1" || strings.EqualFold(q.Get("insecure"), "true")
+	var alpn []string
+	if rawALPN := qGet("alpn"); rawALPN != "" {
+		for _, tok := range strings.Split(rawALPN, ",") {
+			t := strings.TrimSpace(tok)
+			if t != "" {
+				alpn = append(alpn, t)
+			}
+		}
+	}
+	insecStr := strings.ToLower(qGet("allowInsecure", "insecure"))
+	insec := insecStr == "1" || insecStr == "true"
 
 	sum := sha256.Sum224([]byte(pass))
 	var hashHex [56]byte
@@ -114,6 +183,10 @@ func ParseTrojanURI(raw string) (*TrojanConfig, error) {
 		Host:          host,
 		Port:          port,
 		SNI:           sni,
+		Security:      sec,
+		PublicKey:     pubKey,
+		ShortID:       shortID,
+		ALPN:          alpn,
 		Fingerprint:   fp,
 		TransportType: tt,
 		Path:          path,
@@ -270,6 +343,17 @@ func (t *TrojanSlot) dialTLS(ctx context.Context, fragment bool) (net.Conn, erro
 		alpn = []string{"http/1.1"}
 	} else if t.cfg.TransportType == "grpc" {
 		alpn = []string{"h2"}
+	}
+	if len(t.cfg.ALPN) > 0 {
+		alpn = append([]string(nil), t.cfg.ALPN...)
+	}
+	if t.cfg.Security == "reality" {
+		rc, rerr := dialRealityHandshake(ctx, wire, t.cfg.SNI, t.cfg.Fingerprint, t.cfg.PublicKey, t.cfg.ShortID, alpn)
+		if rerr != nil {
+			_ = raw.Close()
+			return nil, rerr
+		}
+		return rc, nil
 	}
 	uc, err := dialUTLSWithALPN(wire, &utls.Config{
 		ServerName:                         t.cfg.SNI,

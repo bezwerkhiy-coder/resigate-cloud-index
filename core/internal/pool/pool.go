@@ -134,6 +134,7 @@ type Pool struct {
 	onSlotClosed   func(slotIdx int)
 	onWarpSlotDied func(endpoint, transportKind, reason string)
 	onZeroHealthy  func()
+	dialProxyFn    func(ctx context.Context, node scanner.ProbedNode) (transport.TransportSlot, error)
 	lastZeroFire  atomic.Int64
 
 	stickyMu               sync.Mutex
@@ -196,6 +197,7 @@ type Config struct {
 	OnSlotClosed   func(slotIdx int)
 	OnWarpSlotDied func(endpoint, transportKind, reason string)
 	OnZeroHealthy  func()
+	DialProxyFn    func(ctx context.Context, node scanner.ProbedNode) (transport.TransportSlot, error)
 }
 
 // New creates a new multi-slot residential tunnel pool.
@@ -233,6 +235,7 @@ func New(cfg Config) *Pool {
 		onSlotClosed:   cfg.OnSlotClosed,
 		onWarpSlotDied: cfg.OnWarpSlotDied,
 		onZeroHealthy:  cfg.OnZeroHealthy,
+		dialProxyFn:    cfg.DialProxyFn,
 		ctx:            ctx,
 		cancel:         cancel,
 	}
@@ -978,6 +981,128 @@ func (p *Pool) AttachExternalSlot(node scanner.ProbedNode, tun transport.Transpo
 	return p.adoptTunnel(node, tun, allowUpgrade)
 }
 
+// AttachManualSlot installs a user-selected live TransportSlot into an existing healthy slot match,
+// an idle slot, or a non-primary slot (preferring non-YouTube), then pins primaryIdx to that slot.
+// Returns the bound slot index (>=0) or -1 if the slot/pool is closed or invalid.
+func (p *Pool) AttachManualSlot(node scanner.ProbedNode, tun transport.TransportSlot) int {
+	if p == nil || transport.IsNil(tun) || !tun.Alive() || p.ctx.Err() != nil {
+		return -1
+	}
+	epKey := node.Candidate.Endpoint()
+	p.mu.Lock()
+	if p.ctx.Err() != nil {
+		p.mu.Unlock()
+		return -1
+	}
+	target := p.maxSlots
+	if target > len(p.slots) {
+		target = len(p.slots)
+	}
+	if target <= 0 {
+		p.mu.Unlock()
+		return -1
+	}
+	// If already live in a slot, close redundant dial and just switch primaryIdx.
+	for i := 0; i < target; i++ {
+		s := p.slots[i]
+		s.mu.RLock()
+		match := s.healthy && s.tun != nil && s.tun.Alive() && s.node != nil &&
+			((node.ExitIP != "" && s.node.ExitIP == node.ExitIP) ||
+				(epKey != "" && (s.node.Candidate.Endpoint() == epKey || s.tun.Endpoint() == epKey)))
+		s.mu.RUnlock()
+		if match {
+			p.primaryIdx = i
+			p.mu.Unlock()
+			go func(t transport.TransportSlot) {
+				_ = t.Close()
+			}(tun)
+			p.logf("INFO", "основной слот переключён на уже активный слот %d (%s)", i+1, node.ExitIP)
+			return i
+		}
+	}
+
+	chosen := -1
+	for i := 0; i < target; i++ {
+		s := p.slots[i]
+		s.mu.RLock()
+		idle := !s.healthy && !s.connecting
+		s.mu.RUnlock()
+		if idle {
+			chosen = i
+			break
+		}
+	}
+	if chosen < 0 {
+		for off := 1; off < target; off++ {
+			idx := (p.primaryIdx + off) % target
+			if idx != p.youtubeSlotIdx {
+				chosen = idx
+				break
+			}
+		}
+		if chosen < 0 {
+			chosen = (p.primaryIdx + 1) % target
+		}
+	}
+
+	s := p.slots[chosen]
+	oldTun, prevCancel, uptimeFn := p.detachSlotLocked(s)
+	nodeCopy := node
+	s.mu.Lock()
+	s.tun = tun
+	s.node = &nodeCopy
+	s.connecting = false
+	s.healthy = true
+	s.connectedAt = time.Now()
+	s.lastError = ""
+	s.consecFails.Store(0)
+	s.liveHealthFails.Store(0)
+	s.liveLatencyMs.Store(int32(node.TargetPingMs))
+	s.minLatencyMs.Store(0)
+	s.congestedUntilUnix.Store(0)
+	s.liveJitterMs.Store(0)
+	s.liveProbeCount.Store(0)
+	s.liveSpeedKbps.Store(int32(node.SpeedKbps))
+	needListener := s.proxyLn == nil && p.onSlotProxy != nil
+	port := s.localPort
+	s.mu.Unlock()
+
+	if node.ExitIP != "" {
+		p.usedExitIPs[node.ExitIP] = true
+	}
+	if epKey != "" {
+		p.usedEndpoints[epKey] = true
+	}
+	p.primaryIdx = chosen
+	p.mu.Unlock()
+
+	if prevCancel != nil {
+		prevCancel()
+	}
+	if uptimeFn != nil {
+		go uptimeFn()
+	}
+	if oldTun != nil {
+		go func(t transport.TransportSlot) {
+			_ = t.Close()
+		}(oldTun)
+	}
+	if p.onSlotOutcome != nil {
+		p.onSlotOutcome(node.Candidate, node.ExitIP, true, node.TargetPingMs, node.SpeedKbps)
+	}
+	if needListener {
+		ln, lnErr := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if lnErr == nil {
+			s.mu.Lock()
+			s.proxyLn = ln
+			s.mu.Unlock()
+			go p.onSlotProxy(ln, chosen)
+		}
+	}
+	p.logf("INFO", "ручное подключение слот %d: %s %s (%s) :%d", chosen+1, node.Candidate.Proto, node.ExitIP, node.ExitCountryCC, port)
+	return chosen
+}
+
 func desiredFastSlots(target int, smartTier bool) int {
 	if !smartTier || target < 3 {
 		return 0
@@ -1155,12 +1280,18 @@ func (p *Pool) adoptTunnel(node scanner.ProbedNode, tun transport.TransportSlot,
 					curPing = s.node.TargetPingMs
 				}
 				// Always allow replacing genuinely slow/high-RTT slots (<6000 kbps or >=220 ms on speed/lowRam) or filling
-				// an empty Speed/Media lane after 45s; apply the 10-minute stability guard on low-RAM TVs
+				// an empty Speed/Media lane quickly; apply the 10-minute stability guard on low-RAM TVs
 				// only to already-fast low-latency slots.
 				freshWindow := 45 * time.Second
 				if isWarpNode && !hasLiveWarp {
 					freshWindow = 0
-				} else if lowRam && curSpeed >= 6000 && curPing < 220 && !needFastLane {
+				} else if needFastLane {
+					if i != p.primaryIdx && (curPing >= 280 || (curSpeed > 0 && curSpeed < 3500)) {
+						freshWindow = 0
+					} else {
+						freshWindow = 6 * time.Second
+					}
+				} else if lowRam && curSpeed >= 6000 && curPing < 220 {
 					freshWindow = 10 * time.Minute
 				}
 				freshOrBusy := (!s.connectedAt.IsZero() && now.Sub(s.connectedAt) < freshWindow) || s.activeStreams.Load() > 0
@@ -1188,8 +1319,12 @@ func (p *Pool) adoptTunnel(node scanner.ProbedNode, tun transport.TransportSlot,
 				if !canUpgrade && needFastLane && !freshOrBusy && i != p.primaryIdx {
 					preservesClean := sc < 3 || cleanResSlots > minCleanSlots
 					fasterPipe := node.SpeedKbps >= 2500 && (curSpeed <= 0 || node.SpeedKbps >= curSpeed+1000 || curSpeed*4 <= node.SpeedKbps*3)
-					closerPipe := node.SpeedKbps >= 2000 && node.TargetPingMs > 0 && node.TargetPingMs <= 160 && curPing >= 240
-					if preservesClean && (fasterPipe || closerPipe) {
+					closerPipe := node.SpeedKbps >= 1500 && node.TargetPingMs > 0 &&
+						((node.TargetPingMs <= 240 && curPing >= 280) || (curPing >= 340 && node.TargetPingMs*2 <= curPing))
+					fastLaneBootstrap := (isCommunityFast || isWarpNode) && fastSlots < desiredFast &&
+						node.SpeedKbps >= 2500 && (node.TargetPingMs == 0 || node.TargetPingMs <= 260) &&
+						(curPing >= 220 || curSpeed < 6000)
+					if preservesClean && (fasterPipe || closerPipe || fastLaneBootstrap) {
 						canUpgrade = true
 					}
 				}
@@ -2873,7 +3008,8 @@ func (p *Pool) connectSlotPreclaimed(slotIdx int, node scanner.ProbedNode, maxRe
 }
 
 func (p *Pool) connectSlotOnce(slotIdx int, node scanner.ProbedNode, keepConnectingOnFail bool, gen uint64) bool {
-	if isNonOVPNModularNode(node) {
+	isModular := isNonOVPNModularNode(node)
+	if isModular && (strings.TrimSpace(node.Candidate.ProxyURI) == "" || p.dialProxyFn == nil) {
 		p.mu.Lock()
 		delete(p.usedExitIPs, node.ExitIP)
 		delete(p.usedEndpoints, node.Candidate.Endpoint())
@@ -2941,14 +3077,20 @@ func (p *Pool) connectSlotOnce(slotIdx int, node scanner.ProbedNode, keepConnect
 		dialCtx = netbridge.WithForceNetType(dialCtx, "cellular")
 	}
 
-	tun, err := ovpn.Start(dialCtx, ovpn.DialOptions{
-		OVPNRaw:           node.Candidate.OVPNRaw,
-		DNSServers:        dns,
-		DialTimeout:       slotDialTimeout,
-		KeepaliveInterval: keepaliveForProfile(prof),
-		SkipCertVerify:    true,
-		DPIStrategy:       node.DPIStrategy,
-	})
+	var tun transport.TransportSlot
+	var err error
+	if isModular {
+		tun, err = p.dialProxyFn(dialCtx, node)
+	} else {
+		tun, err = ovpn.Start(dialCtx, ovpn.DialOptions{
+			OVPNRaw:           node.Candidate.OVPNRaw,
+			DNSServers:        dns,
+			DialTimeout:       slotDialTimeout,
+			KeepaliveInterval: keepaliveForProfile(prof),
+			SkipCertVerify:    true,
+			DPIStrategy:       node.DPIStrategy,
+		})
+	}
 	if err != nil {
 		if dialCtx.Err() != nil && p.ctx.Err() == nil {
 			// Superseded by a newer slot claim / eviction: exit silently without penalizing this node.

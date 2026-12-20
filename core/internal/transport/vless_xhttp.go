@@ -108,6 +108,7 @@ func (c *VlessConfig) IsSupported() bool {
 // ParseVlessURI parses standard Xray/sing-box vless:// share links.
 func ParseVlessURI(raw string) (*VlessConfig, error) {
 	clean := strings.TrimSpace(raw)
+	clean = strings.ReplaceAll(clean, "&amp;", "&")
 	if !strings.HasPrefix(strings.ToLower(clean), "vless://") {
 		return nil, errors.New("expected vless:// scheme")
 	}
@@ -495,27 +496,28 @@ func dialUTLSWithALPN(raw net.Conn, cfg *utls.Config, fp utls.ClientHelloID, alp
 	return utls.UClient(raw, safeCfg, fp), nil
 }
 
-// dialRealityTLS executes the authentic XTLS REALITY TLS 1.3 ClientHello handshake:
+// dialRealityHandshake executes the authentic XTLS REALITY TLS 1.3 ClientHello handshake:
 //   - Ephemeral X25519 ECDH with server PublicKey (pbk)
 //   - HKDF-SHA256(sharedKey, ClientHello.Random[:20], "REALITY") -> 32-byte authKey
 //   - AES-256-GCM(authKey, Random[20:32], version||timestamp||shortId, AAD=RawClientHelloWithZeroSessionID) -> SessionID
 //   - Ed25519 server certificate HMAC-SHA512(authKey, cert.PublicKey) == cert.Signature verification
-func (v *VlessXHTTPSlot) dialRealityTLS(ctx context.Context, raw net.Conn) (net.Conn, error) {
-	pubKey, err := ecdh.X25519().NewPublicKey(v.cfg.PublicKey[:])
+func dialRealityHandshake(
+	ctx context.Context,
+	raw net.Conn,
+	sni string,
+	fingerprint string,
+	pubKeyBytes [32]byte,
+	shortID []byte,
+	alpn []string,
+) (net.Conn, error) {
+	pubKey, err := ecdh.X25519().NewPublicKey(pubKeyBytes[:])
 	if err != nil {
 		return nil, fmt.Errorf("reality pubkey: %w", err)
 	}
-	alpn := []string{"h2", "http/1.1"}
-	if v.cfg.TransportType == "ws" || v.cfg.TransportType == "httpupgrade" {
-		alpn = []string{"http/1.1"}
-	} else if v.cfg.TransportType == "grpc" {
-		alpn = []string{"h2"}
-	}
-
 	var authKey []byte
 	var certVerified atomic.Bool
 	uCfg := &utls.Config{
-		ServerName:             v.cfg.SNI,
+		ServerName:             sni,
 		NextProtos:             alpn,
 		InsecureSkipVerify:     true, // REALITY authenticates via HMAC-SHA512 over temporary Ed25519 cert
 		SessionTicketsDisabled: true,
@@ -528,7 +530,7 @@ func (v *VlessXHTTPSlot) dialRealityTLS(ctx context.Context, raw net.Conn) (net.
 		},
 	}
 
-	fp := selectUTLSFingerprint(v.cfg.Fingerprint)
+	fp := selectUTLSFingerprint(fingerprint)
 	if fp == utls.HelloRandomized {
 		fp = utls.HelloChrome_Auto
 	}
@@ -553,7 +555,7 @@ func (v *VlessXHTTPSlot) dialRealityTLS(ctx context.Context, raw net.Conn) (net.
 	hello.SessionId[2] = 6
 	hello.SessionId[3] = 0
 	binary.BigEndian.PutUint32(hello.SessionId[4:8], uint32(time.Now().Unix()))
-	sid := v.cfg.ShortID
+	sid := shortID
 	if len(sid) > 8 {
 		sid = sid[:8]
 	}
@@ -593,6 +595,16 @@ func (v *VlessXHTTPSlot) dialRealityTLS(ctx context.Context, raw net.Conn) (net.
 		return nil, errors.New("reality: handshake completed without verified REALITY cert")
 	}
 	return uc, nil
+}
+
+func (v *VlessXHTTPSlot) dialRealityTLS(ctx context.Context, raw net.Conn) (net.Conn, error) {
+	alpn := []string{"h2", "http/1.1"}
+	if v.cfg.TransportType == "ws" || v.cfg.TransportType == "httpupgrade" {
+		alpn = []string{"http/1.1"}
+	} else if v.cfg.TransportType == "grpc" {
+		alpn = []string{"h2"}
+	}
+	return dialRealityHandshake(ctx, raw, v.cfg.SNI, v.cfg.Fingerprint, v.cfg.PublicKey, v.cfg.ShortID, alpn)
 }
 
 func verifyRealityPeerCert(rawCerts [][]byte, authKey []byte) error {
