@@ -102,6 +102,7 @@ type slot struct {
 	stallWindowStart   atomic.Int64
 	stallCount         atomic.Int32
 	stallProbing       atomic.Bool
+	stallHosts         map[string]time.Time
 	activeStreams      atomic.Int64
 	hasActiveBulk      atomic.Bool
 	bulkFlows          atomic.Int32
@@ -132,10 +133,17 @@ type Pool struct {
 	onSlotOutcome func(cand catalog.Candidate, exitIP string, ok bool, latencyMs, speedKbps int)
 	onSlotUptime   func(endpoint string, uptimeSecs uint64)
 	onSlotClosed   func(slotIdx int)
+	onTunnelDrained func(tunID uint64)
 	onWarpSlotDied func(endpoint, transportKind, reason string)
 	onZeroHealthy  func()
 	dialProxyFn    func(ctx context.Context, node scanner.ProbedNode) (transport.TransportSlot, error)
 	lastZeroFire  atomic.Int64
+
+	drainMu         sync.RWMutex
+	drainingTuns    map[uint64]transport.TransportSlot
+	drainingOrder   []uint64
+	shadowCoolMu    sync.Mutex
+	shadowCooldowns map[string]time.Time
 
 	stickyMu               sync.Mutex
 	stickyMap              map[string]stickyEntry
@@ -176,6 +184,7 @@ type Pool struct {
 	totalVideoFlows  atomic.Int32
 	lastAdaptMu      sync.RWMutex
 	lastAdaptLabel   string
+	lastAdaptClass   split.TrafficClass
 	lastAdaptUpdated time.Time
 }
 
@@ -225,8 +234,10 @@ func New(cfg Config) *Pool {
 		dnsServers:     append([]netip.Addr(nil), cfg.DNSServers...),
 		usedExitIPs:    make(map[string]bool),
 		usedEndpoints:  make(map[string]bool),
-		cooldowns:      make(map[string]time.Time),
-		stickyMap:      make(map[string]stickyEntry),
+		cooldowns:       make(map[string]time.Time),
+		drainingTuns:    make(map[uint64]transport.TransportSlot),
+		shadowCooldowns: make(map[string]time.Time),
+		stickyMap:       make(map[string]stickyEntry),
 		blacklist:      cfg.Blacklist,
 		onLog:          cfg.OnLog,
 		onSlotProxy:    cfg.OnSlotProxy,
@@ -705,9 +716,94 @@ func (p *Pool) GetTunnel(slotIdx int) transport.TransportSlot {
 	return tun
 }
 
+// SetOnTunnelDrained registers a callback fired after a gracefully draining tunnel closes
+// so L3 NAT bindings and demux maps are cleaned up without cutting live flows prematurely.
+func (p *Pool) SetOnTunnelDrained(fn func(tunID uint64)) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.onTunnelDrained = fn
+	p.mu.Unlock()
+}
+
 // GetRawL3 returns the RawL3Transport interface for slotIdx if that slot's transport supports raw L3 injection/NAT.
 func (p *Pool) GetRawL3(slotIdx int) (transport.RawL3Transport, bool) {
 	return transport.AsRawL3(p.GetTunnel(slotIdx))
+}
+
+// GetRawL3ByID resolves a RawL3Transport either from active slotIdx or from the bounded graceful-drain
+// map when tunID identifies a replaced live tunnel still finishing active streams.
+func (p *Pool) GetRawL3ByID(slotIdx int, tunID uint64) (transport.RawL3Transport, bool) {
+	if raw, ok := p.GetRawL3(slotIdx); ok && (tunID == 0 || raw.ID() == tunID) {
+		return raw, true
+	}
+	if p == nil || tunID == 0 {
+		return nil, false
+	}
+	p.drainMu.RLock()
+	tun := p.drainingTuns[tunID]
+	p.drainMu.RUnlock()
+	if transport.IsNil(tun) || !tun.Alive() {
+		return nil, false
+	}
+	return transport.AsRawL3(tun)
+}
+
+func (p *Pool) drainDurationDefault() time.Duration {
+	if p != nil && p.lowRamMode.Load() {
+		return 15 * time.Second
+	}
+	return 35 * time.Second
+}
+
+// MarkShadowCooldown records a negative cooldown for an evicted/failed Shadow #99 exit so it is not
+// immediately re-activated from the shadow cache right after stalling.
+func (p *Pool) MarkShadowCooldown(exitIP, ep string, dur time.Duration) {
+	if p == nil || dur <= 0 || (exitIP == "" && ep == "") {
+		return
+	}
+	until := time.Now().Add(dur)
+	p.shadowCoolMu.Lock()
+	if p.shadowCooldowns == nil {
+		p.shadowCooldowns = make(map[string]time.Time)
+	}
+	if len(p.shadowCooldowns) > 128 {
+		now := time.Now()
+		for k, exp := range p.shadowCooldowns {
+			if !now.Before(exp) {
+				delete(p.shadowCooldowns, k)
+			}
+		}
+	}
+	if exitIP != "" {
+		p.shadowCooldowns["ip:"+exitIP] = until
+	}
+	if ep != "" {
+		p.shadowCooldowns["ep:"+ep] = until
+	}
+	p.shadowCoolMu.Unlock()
+}
+
+// IsShadowInCooldown reports whether exitIP or ep is temporarily barred from Shadow #99 reactivation.
+func (p *Pool) IsShadowInCooldown(exitIP, ep string) bool {
+	if p == nil || (exitIP == "" && ep == "") {
+		return false
+	}
+	now := time.Now()
+	p.shadowCoolMu.Lock()
+	defer p.shadowCoolMu.Unlock()
+	if exitIP != "" {
+		if exp, ok := p.shadowCooldowns["ip:"+exitIP]; ok && now.Before(exp) {
+			return true
+		}
+	}
+	if ep != "" {
+		if exp, ok := p.shadowCooldowns["ep:"+ep]; ok && now.Before(exp) {
+			return true
+		}
+	}
+	return false
 }
 
 // ShadowTrafficStats returns live byte counters and health state for the isolated Shadow YouTube slot (#99).
@@ -1386,7 +1482,11 @@ func (p *Pool) adoptTunnel(node scanner.ProbedNode, tun transport.TransportSlot,
 				// only to already-fast low-latency slots.
 				freshWindow := 45 * time.Second
 				if isWarpNode && !hasLiveWarp {
-					freshWindow = 0
+					if curSpeed < 2000 {
+						freshWindow = 0
+					} else {
+						freshWindow = 10 * time.Second
+					}
 				} else if needFastLane {
 					if i != p.primaryIdx && (curPing >= 280 || (curSpeed > 0 && curSpeed < 3500)) {
 						freshWindow = 0
@@ -1449,9 +1549,9 @@ func (p *Pool) adoptTunnel(node scanner.ProbedNode, tun transport.TransportSlot,
 						canUpgrade = true
 					}
 				}
-				// Protect healthy GOLD slots (sc >= 4) from being replaced by a WARP node (especially relayed FAST 0/5)
+				// Protect primary slot and healthy GOLD slots (sc >= 4) from being replaced by a WARP node
 				// when clean residential slots are not comfortably above minimum or another non-GOLD slot exists.
-				if isWarpNode && sc >= 4 && cleanResSlots <= minCleanSlots+1 {
+				if isWarpNode && (i == p.primaryIdx || (sc >= 4 && cleanResSlots <= minCleanSlots+1)) {
 					canUpgrade = false
 				}
 				if i == p.youtubeSlotIdx && sc >= newScore && node.SpeedKbps <= curSpeed && (curPing < 600 || node.TargetPingMs >= curPing) {
@@ -1561,9 +1661,13 @@ func (p *Pool) adoptTunnel(node scanner.ProbedNode, tun transport.TransportSlot,
 	p.mu.Unlock()
 
 	if oldTun != nil {
-		_ = oldTun.Close()
-		if p.onSlotClosed != nil {
-			go p.onSlotClosed(chosenSlot)
+		if oldTun.Alive() {
+			p.closeTunnelAfterDrain(oldTun, p.drainDurationDefault())
+		} else {
+			_ = oldTun.Close()
+			if p.onSlotClosed != nil {
+				go p.onSlotClosed(chosenSlot)
+			}
 		}
 	}
 
@@ -1607,6 +1711,12 @@ func (p *Pool) RaceWarmCandidates(nodes []scanner.ProbedNode, concurrency int, o
 // idle lower-tier or slow slots via Make-Before-Break without tearing down active streams.
 func (p *Pool) RaceWarmUpgrade(nodes []scanner.ProbedNode, concurrency int) {
 	p.raceWarm(nodes, concurrency, true, nil)
+}
+
+// RaceWarmUpgradeWithFirstReady behaves like RaceWarmUpgrade and signals onFirstReady once
+// the first healthy upgraded tunnel is adopted into the pool (used for Make-Before-Break handovers).
+func (p *Pool) RaceWarmUpgradeWithFirstReady(nodes []scanner.ProbedNode, concurrency int, onFirstReady func()) {
+	p.raceWarm(nodes, concurrency, true, onFirstReady)
 }
 
 func (p *Pool) raceWarm(nodes []scanner.ProbedNode, concurrency int, allowUpgrade bool, onFirstReady func()) {
@@ -1900,7 +2010,11 @@ func (p *Pool) AdoptYouTubeTunnel(node scanner.ProbedNode, tun transport.Transpo
 		if oldTun.Alive() {
 			// Let already-playing YouTube video/chunk downloads drain cleanly without mid-stream stutter;
 			// new requests immediately route over the newly promoted Shadow slot, and Pool.Close cancels the wait.
-			p.closeTunnelAfterDrain(oldTun, 15*time.Second)
+			ytDrain := 25 * time.Second
+			if p.lowRamMode.Load() {
+				ytDrain = 15 * time.Second
+			}
+			p.closeTunnelAfterDrain(oldTun, ytDrain)
 		} else {
 			_ = oldTun.Close()
 			if p.onSlotClosed != nil {
@@ -2396,23 +2510,130 @@ func (p *Pool) StartAutoHeal() {
 	}()
 }
 
-// closeTunnelAfterDrain closes a replaced live tunnel after a grace drain window,
-// or immediately when the pool shuts down.
-func (p *Pool) closeTunnelAfterDrain(tun transport.TransportSlot, drain time.Duration) {
+// closeTunnelAfterDrain retains a replaced live tunnel in the bounded draining registry so
+// in-flight TCP/L3 NAT flows finish smoothly, exiting early once idle for 6s (2 consecutive 3s windows)
+// or when maxDrain / !Alive() / Pool.Close() triggers.
+func (p *Pool) closeTunnelAfterDrain(tun transport.TransportSlot, maxDrain time.Duration) {
 	if transport.IsNil(tun) {
 		return
 	}
+	tunID := tun.ID()
+	p.mu.RLock()
+	onDrained := p.onTunnelDrained
+	p.mu.RUnlock()
+
+	if !tun.Alive() || p.ctx.Err() != nil {
+		_ = tun.Close()
+		if onDrained != nil && tunID != 0 {
+			onDrained(tunID)
+		}
+		return
+	}
+	if maxDrain <= 0 {
+		maxDrain = p.drainDurationDefault()
+	}
+	maxDraining := 4
+	if p.lowRamMode.Load() {
+		maxDraining = 2
+	}
+	var evictedOld []transport.TransportSlot
+	p.drainMu.Lock()
+	if p.drainingTuns == nil {
+		p.drainingTuns = make(map[uint64]transport.TransportSlot)
+	}
+	for len(p.drainingOrder) >= maxDraining {
+		oldID := p.drainingOrder[0]
+		p.drainingOrder = p.drainingOrder[1:]
+		if ot, ok := p.drainingTuns[oldID]; ok {
+			delete(p.drainingTuns, oldID)
+			evictedOld = append(evictedOld, ot)
+		}
+	}
+	p.drainingTuns[tunID] = tun
+	p.drainingOrder = append(p.drainingOrder, tunID)
+	p.drainMu.Unlock()
+
+	for _, ot := range evictedOld {
+		go func(old transport.TransportSlot) {
+			oid := old.ID()
+			_ = old.Close()
+			if onDrained != nil && oid != 0 {
+				onDrained(oid)
+			}
+		}(ot)
+	}
+
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
-		timer := time.NewTimer(drain)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-		case <-p.ctx.Done():
+		deadline := time.Now().Add(maxDrain)
+		prevTx, prevRx := tun.Stats()
+		idleWindows := 0
+		pollDur := 3 * time.Second
+		if maxDrain < pollDur {
+			pollDur = maxDrain
 		}
+		ticker := time.NewTicker(pollDur)
+		defer ticker.Stop()
+
+	waitLoop:
+		for tun.Alive() && time.Now().Before(deadline) {
+			select {
+			case <-p.ctx.Done():
+				break waitLoop
+			case <-tun.Done():
+				break waitLoop
+			case <-ticker.C:
+				curTx, curRx := tun.Stats()
+				if curTx == prevTx && curRx == prevRx {
+					idleWindows++
+					if idleWindows >= 2 {
+						break waitLoop
+					}
+				} else {
+					prevTx, prevRx = curTx, curRx
+					idleWindows = 0
+				}
+			}
+		}
+
+		p.drainMu.Lock()
+		_, stillListed := p.drainingTuns[tunID]
+		if stillListed {
+			delete(p.drainingTuns, tunID)
+			for i, id := range p.drainingOrder {
+				if id == tunID {
+					p.drainingOrder = append(p.drainingOrder[:i], p.drainingOrder[i+1:]...)
+					break
+				}
+			}
+		}
+		p.drainMu.Unlock()
+
 		_ = tun.Close()
+		if onDrained != nil && tunID != 0 {
+			onDrained(tunID)
+		}
 	}()
+}
+
+func (p *Pool) closeSlotDrainingLocked(s *slot) {
+	tun, prevCancel, uptimeFn := p.detachSlotLocked(s)
+	if prevCancel != nil {
+		prevCancel()
+	}
+	if uptimeFn != nil {
+		go uptimeFn()
+	}
+	if tun != nil {
+		if tun.Alive() && p.ctx.Err() == nil {
+			p.closeTunnelAfterDrain(tun, p.drainDurationDefault())
+		} else {
+			go func(t transport.TransportSlot) {
+				_ = t.Close()
+			}(tun)
+		}
+	}
 }
 
 // RefreshAgingSlotsAfterWake bypasses the proactive-refresh throttle after deep Doze sleep
@@ -2610,7 +2831,7 @@ func (p *Pool) maybeProactiveRefreshAgingSlot() {
 			p.onSlotOutcome(nextNode.Candidate, nextNode.ExitIP, true, rtt, nextNode.SpeedKbps)
 		}
 		if oldTun != nil {
-			p.closeTunnelAfterDrain(oldTun, 8*time.Second)
+			p.closeTunnelAfterDrain(oldTun, p.drainDurationDefault())
 		}
 		p.logf("INFO", "проактивная бесшовная ротация слота %d (%s → %s, %d мс) до reneg-sec",
 			slotIdx+1, oldExitIP, nextNode.ExitIP, rtt)
@@ -2637,7 +2858,7 @@ func (p *Pool) Resize(newMax int) {
 		}
 	} else if newMax < oldMax {
 		for i := newMax; i < len(p.slots); i++ {
-			p.closeSlotLocked(p.slots[i])
+			p.closeSlotDrainingLocked(p.slots[i])
 		}
 		if p.primaryIdx >= newMax {
 			p.primaryIdx = 0
@@ -3744,7 +3965,25 @@ func (p *Pool) IsDualNicEnabled() bool {
 	return p != nil && p.dualNic.Load()
 }
 
-// RecordAdaptation stores the most recent dominant adaptive scenario label for the Dashboard banner.
+// RecordAdaptation stores the most recent dominant adaptive scenario label for the Dashboard banner,
+// preventing low-priority background pings (e.g. StrictClean telemetry) from overwriting active video/voice/bulk labels.
+func adaptationPriority(cls split.TrafficClass) int {
+	switch cls {
+	case split.ClassVideoStream:
+		return 5
+	case split.ClassVoiceGame:
+		return 4
+	case split.ClassBulkDownload:
+		return 3
+	case split.ClassSocialBurst:
+		return 2
+	case split.ClassStrictClean:
+		return 1
+	default:
+		return 0
+	}
+}
+
 func (p *Pool) RecordAdaptation(cls split.TrafficClass, slotIdx int) {
 	if p == nil || cls == split.ClassDefault {
 		return
@@ -3776,9 +4015,18 @@ func (p *Pool) RecordAdaptation(cls split.TrafficClass, slotIdx int) {
 	if metric != "" {
 		label += " • " + metric
 	}
+	now := time.Now()
+	newPrio := adaptationPriority(cls)
 	p.lastAdaptMu.Lock()
+	curPrio := adaptationPriority(p.lastAdaptClass)
+	if curPrio > newPrio && (now.Sub(p.lastAdaptUpdated) < 12*time.Second ||
+		(p.lastAdaptClass == split.ClassVideoStream && p.IsVideoStreamActive())) {
+		p.lastAdaptMu.Unlock()
+		return
+	}
 	p.lastAdaptLabel = label
-	p.lastAdaptUpdated = time.Now()
+	p.lastAdaptClass = cls
+	p.lastAdaptUpdated = now
 	p.lastAdaptMu.Unlock()
 }
 
@@ -3919,6 +4167,7 @@ func (p *Pool) OrderedSlotsForClass(host string, trafficClass split.TrafficClass
 		isCommunity  bool
 		hasBulk      bool
 		congested    bool
+		consecFails  int32
 	}
 	smartTier := p.smartTierRouting.Load()
 	isTG := trafficClass == split.ClassSocialBurst || split.IsTelegramIP(host) || strings.Contains(strings.ToLower(host), "telegram")
@@ -4090,6 +4339,7 @@ func (p *Pool) OrderedSlotsForClass(host string, trafficClass split.TrafficClass
 			isCommunity:  isCommunitySlot,
 			hasBulk:      hasBulk,
 			congested:    congested,
+			consecFails:  s.consecFails.Load(),
 		})
 		healthySet[s.index] = true
 	}
@@ -4246,9 +4496,9 @@ func (p *Pool) OrderedSlotsForClass(host string, trafficClass split.TrafficClass
 
 	hostKey := registrableDomainKey(host)
 
-	// Geo-Consistent Video Lane (non-YouTube ClassVideoStream):
-	// Group up to 2 fastest healthy slots of the SAME exit country at the front ("Video CDN Lock") so
-	// DASH/HLS segments aggregate throughput without resetting geo-bound CDN tokens.
+	// Geo-Consistent Sticky Video Lane (non-YouTube ClassVideoStream):
+	// Pin each video CDN host (eTLD+1) to one healthy slot with hysteresis tolerance to prevent
+	// mid-stream IP jumps / CDN token resets, then append up to 1 fast healthy sibling in the same country.
 	if isVideoClass && !isYT {
 		sort.SliceStable(healthy, func(i, j int) bool {
 			if healthy[i].score != healthy[j].score {
@@ -4256,12 +4506,44 @@ func (p *Pool) OrderedSlotsForClass(host string, trafficClass split.TrafficClass
 			}
 			return healthy[i].idx < healthy[j].idx
 		})
-		leaderCC := healthy[0].cc
+		chosen := healthy[0]
+		if hostKey != "" {
+			now := time.Now()
+			p.stickyMu.Lock()
+			if len(p.stickyMap) > 2048 {
+				p.stickyMap = make(map[string]stickyEntry, 256)
+			}
+			entry, ok := p.stickyMap[hostKey]
+			kept := false
+			if ok && now.Sub(entry.lastUsed) < 10*time.Minute && healthySet[entry.slotIdx] {
+				for _, h := range healthy {
+					if h.idx == entry.slotIdx {
+						degraded := h.congested || h.consecFails > 0 ||
+							(h.speedKbps > 0 && h.speedKbps < 1500 && bestSpeed >= h.speedKbps*2 && bestSpeed >= 2500) ||
+							(h.pingMs > 600 && bestPing > 0 && bestPing < 250)
+						if !degraded {
+							chosen = h
+							p.stickyMap[hostKey] = stickyEntry{slotIdx: h.idx, lastUsed: now}
+							kept = true
+						}
+						break
+					}
+				}
+			}
+			if !kept {
+				p.stickyMap[hostKey] = stickyEntry{slotIdx: chosen.idx, lastUsed: now}
+			}
+			p.stickyMu.Unlock()
+		}
 		sameCC := make([]int, 0, 2)
+		sameCC = append(sameCC, chosen.idx)
 		others := make([]int, 0, len(healthy))
 		for _, h := range healthy {
-			isFastEnough := !h.congested && (h.speedKbps == 0 || h.speedKbps >= 1200) && (h.pingMs == 0 || h.pingMs <= 1000)
-			if leaderCC != "" && h.cc == leaderCC && len(sameCC) < 2 && (len(sameCC) == 0 || isFastEnough) {
+			if h.idx == chosen.idx {
+				continue
+			}
+			isFastEnough := !h.congested && (h.speedKbps == 0 || h.speedKbps >= 1500) && (h.pingMs == 0 || h.pingMs <= 1000)
+			if chosen.cc != "" && h.cc == chosen.cc && len(sameCC) < 2 && isFastEnough {
 				sameCC = append(sameCC, h.idx)
 			} else {
 				others = append(others, h.idx)
@@ -4567,6 +4849,12 @@ func (p *Pool) ProbeActiveSlotsDebounced() {
 // ProbeActiveSlots checks all active tunnels concurrently via in-tunnel UDP DNS + TCP SYN-ACK fallback.
 // When evictOnFirstFail is true (e.g., Wi-Fi <-> 4G network switch), stale dead sockets are evicted immediately!
 func (p *Pool) ProbeActiveSlots(evictOnFirstFail bool) {
+	p.ProbeActiveSlotsBefore(evictOnFirstFail, time.Time{})
+}
+
+// ProbeActiveSlotsBefore probes active tunnels connected strictly before cutoff (or all tunnels if cutoff.IsZero())
+// so post-handover tunnels established on the new carrier are never prematurely probed or evicted mid-switch.
+func (p *Pool) ProbeActiveSlotsBefore(evictOnFirstFail bool, cutoff time.Time) {
 	if !p.liveProbeMu.TryLock() {
 		return
 	}
@@ -4604,6 +4892,9 @@ func (p *Pool) ProbeActiveSlots(evictOnFirstFail bool) {
 		if !ok || tun == nil {
 			continue
 		}
+		if !cutoff.IsZero() && !connAt.IsZero() && !connAt.Before(cutoff) {
+			continue
+		}
 		if !evictOnFirstFail && !connAt.IsZero() && now.Sub(connAt) < 12*time.Second {
 			continue
 		}
@@ -4623,8 +4914,16 @@ func (p *Pool) ProbeActiveSlots(evictOnFirstFail bool) {
 				fails := sl.liveHealthFails.Add(1)
 				if sl.index == ShadowSlotIndex {
 					if evictOnFirstFail || !t.Alive() || fails >= 3 {
-						p.logf("WARN", "активная проверка: теневой YouTube-слот (%s) не отвечает (%v) — очищаем", sl.exitIP(), err)
+						shEP := ""
+						sl.mu.RLock()
+						if sl.node != nil {
+							shEP = sl.node.Candidate.Endpoint()
+						}
+						sl.mu.RUnlock()
+						shExit := sl.exitIP()
+						p.logf("WARN", "активная проверка: теневой YouTube-слот (%s) не отвечает (%v) — очищаем", shExit, err)
 						sl.liveHealthFails.Store(0)
+						p.MarkShadowCooldown(shExit, shEP, 5*time.Minute)
 						p.ClearShadowYouTube()
 					}
 					return
@@ -4638,10 +4937,10 @@ func (p *Pool) ProbeActiveSlots(evictOnFirstFail bool) {
 					p.mu.RLock()
 					hc := p.healthyCountLocked(p.maxSlots)
 					p.mu.RUnlock()
-					// Serialize eviction decisions so routine background probes never wipe all healthy slots at once.
-					// During explicit wakeup / network-recovery probes (evictOnFirstFail == true), allow evicting
-					// every unresponsive zombie tunnel immediately so RaceWarmCandidates can replace them in ~1s.
-					if !evictOnFirstFail && hc <= 1 && t.Alive() && (!p.deadPeerDetection.Load() || fails < 4) {
+					// Serialize eviction decisions so routine probes and handovers avoid wiping the last live slot
+					// before replacement tunnels come online (Kill-Switch blackout prevention).
+					preserveLast := hc <= 1 && t.Alive() && ((!evictOnFirstFail && (!p.deadPeerDetection.Load() || fails < 4)) || (cutoff.IsZero() && evictOnFirstFail && fails < 2))
+					if preserveLast {
 						evictMu.Unlock()
 						p.logf("WARN", "активная проверка: последний живой слот %d лагает (%v) — сохраняем его и поднимаем резерв", sl.index+1, err)
 						go p.fillEmptySlots()
@@ -4932,7 +5231,15 @@ func (p *Pool) RecordFailoverForTunnel(slotIdx int, expectedTunID uint64) {
 			// Tolerate transient Chrome/Cronet preconnect cancels on high-RTT ad-free relays;
 			// ProbeActiveSlots + real dead tunnel detection still evicts broken tunnels promptly.
 			if shadow.consecFails.Add(1) >= 6 {
-				p.logf("WARN", "теневой YouTube-слот (%s) нестабилен (%d сбоев подряд) — возвращаем на основной пул", shadow.exitIP(), shadow.consecFails.Load())
+				shEP := ""
+				shadow.mu.RLock()
+				if shadow.node != nil {
+					shEP = shadow.node.Candidate.Endpoint()
+				}
+				shadow.mu.RUnlock()
+				shExit := shadow.exitIP()
+				p.logf("WARN", "теневой YouTube-слот (%s) нестабилен (%d сбоев подряд) — возвращаем на основной пул", shExit, shadow.consecFails.Load())
+				p.MarkShadowCooldown(shExit, shEP, 5*time.Minute)
 				p.ClearShadowYouTube()
 			}
 		}
@@ -5225,9 +5532,13 @@ func (p *Pool) replaceSlotMiniRace(slotIdx int, cands []scanner.ProbedNode, gen 
 	p.mu.Unlock()
 
 	if oldTun != nil {
-		go func(t transport.TransportSlot) { _ = t.Close() }(oldTun)
-		if p.onSlotClosed != nil {
-			go p.onSlotClosed(slotIdx)
+		if oldTun.Alive() {
+			p.closeTunnelAfterDrain(oldTun, p.drainDurationDefault())
+		} else {
+			go func(t transport.TransportSlot) { _ = t.Close() }(oldTun)
+			if p.onSlotClosed != nil {
+				go p.onSlotClosed(slotIdx)
+			}
 		}
 	}
 	if needListener {
@@ -5291,8 +5602,13 @@ func (p *Pool) RecordDialOutcome(slotIdx int, ok bool, ttfbMs int) {
 }
 
 // RecordSlotStall handles a silent data-plane traffic freeze detected by L3 NAT, Gateway, or bandwidth watchdog.
-// Marks the slot congested immediately, rotates primary away if needed, probes in-tunnel health, and evicts or clears wedged slots.
 func (p *Pool) RecordSlotStall(slotIdx int, reason string) {
+	p.RecordSlotStallForHost(slotIdx, reason, "")
+}
+
+// RecordSlotStallForHost tracks stalled destination hosts per slot so single-host blackholes/uploads
+// never evict a healthy tunnel. Only genuinely dead tunnels or multi-host HTTPS blackholes are evicted.
+func (p *Pool) RecordSlotStallForHost(slotIdx int, reason, host string) {
 	if p == nil || p.ctx.Err() != nil || !p.deviceOnline.Load() || p.InLocalNetBackoff() {
 		return
 	}
@@ -5300,7 +5616,7 @@ func (p *Pool) RecordSlotStall(slotIdx int, reason string) {
 		go p.EnsureMultiHop()
 		return
 	}
-	p.RecordSlotCongestion(slotIdx, 25*time.Second)
+	p.RecordSlotCongestion(slotIdx, 8*time.Second)
 
 	p.mu.RLock()
 	sl := p.slotLocked(slotIdx)
@@ -5311,18 +5627,35 @@ func (p *Pool) RecordSlotStall(slotIdx int, reason string) {
 		return
 	}
 
-	sl.mu.RLock()
+	now := time.Now()
+	normHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	sl.mu.Lock()
 	ok := sl.healthy && !sl.connecting && sl.tun != nil
 	tun := sl.tun
-	var exitIP string
+	var exitIP, exitEP string
 	var tunID uint64
 	if tun != nil {
 		tunID = tun.ID()
 	}
 	if sl.node != nil {
 		exitIP = sl.node.ExitIP
+		exitEP = sl.node.Candidate.Endpoint()
 	}
-	sl.mu.RUnlock()
+	if normHost != "" {
+		if sl.stallHosts == nil {
+			sl.stallHosts = make(map[string]time.Time, 8)
+		}
+		for h, ts := range sl.stallHosts {
+			if now.Sub(ts) > 35*time.Second {
+				delete(sl.stallHosts, h)
+			}
+		}
+		if len(sl.stallHosts) < 32 {
+			sl.stallHosts[normHost] = now
+		}
+	}
+	distinctHosts := len(sl.stallHosts)
+	sl.mu.Unlock()
 	if !ok || tun == nil {
 		return
 	}
@@ -5331,19 +5664,42 @@ func (p *Pool) RecordSlotStall(slotIdx int, reason string) {
 		_, _ = p.rotatePrimaryIf(slotIdx)
 	}
 
-	nowSec := time.Now().Unix()
+	nowSec := now.Unix()
 	winStart := sl.stallWindowStart.Load()
 	if winStart == 0 || nowSec-winStart > 35 {
 		sl.stallWindowStart.Store(nowSec)
 		sl.stallCount.Store(0)
 	}
-	stalls := sl.stallCount.Add(1)
+	sl.stallCount.Add(1)
 	if !sl.stallProbing.CompareAndSwap(false, true) {
 		return
 	}
 
 	p.wg.Add(1)
-	go p.probeAndHealStalledSlot(sl, slotIdx, tunID, tun, dnsList, exitIP, reason, stalls)
+	go p.probeAndHealStalledSlot(sl, slotIdx, tunID, tun, dnsList, exitIP, exitEP, reason, normHost, distinctHosts)
+}
+
+func (p *Pool) probeSlotHTTPS204(ctx context.Context, tun transport.TransportSlot) error {
+	tr := &http.Transport{
+		DialContext:         tun.DialContext,
+		TLSHandshakeTimeout: 2500 * time.Millisecond,
+		DisableKeepAlives:   true,
+	}
+	defer tr.CloseIdleConnections()
+	cl := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.gstatic.com/generate_204", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := cl.Do(req)
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status %d", resp.StatusCode)
+	}
+	return nil
 }
 
 func (p *Pool) probeAndHealStalledSlot(
@@ -5352,8 +5708,8 @@ func (p *Pool) probeAndHealStalledSlot(
 	expectedTunID uint64,
 	tun transport.TransportSlot,
 	dnsList []netip.Addr,
-	exitIP, reason string,
-	stalls int32,
+	exitIP, exitEP, reason, host string,
+	distinctHosts int,
 ) {
 	defer p.wg.Done()
 	defer sl.stallProbing.Store(false)
@@ -5361,17 +5717,28 @@ func (p *Pool) probeAndHealStalledSlot(
 	if p.ctx.Err() != nil {
 		return
 	}
-	pCtx, cancel := context.WithTimeout(p.ctx, 1800*time.Millisecond)
-	_, err := tun.ProbeHealth(pCtx, dnsList)
+	pCtx, cancel := context.WithTimeout(p.ctx, 2000*time.Millisecond)
+	rtt, err := tun.ProbeHealth(pCtx, dnsList)
 	cancel()
 	if p.ctx.Err() != nil {
 		return
 	}
 
-	if err != nil || !tun.Alive() || stalls >= 2 {
+	evict := err != nil || !tun.Alive()
+	if !evict && distinctHosts >= 4 && reason != "video_collapse" {
+		hCtx, hCancel := context.WithTimeout(p.ctx, 3*time.Second)
+		if herr := p.probeSlotHTTPS204(hCtx, tun); herr != nil {
+			evict = true
+			err = herr
+		}
+		hCancel()
+	}
+
+	if evict {
 		p.stallHealCount.Add(1)
 		if slotIdx == ShadowSlotIndex {
 			p.logf("WARN", "[heal] Теневой YouTube-слот (%s) завис (%s) — переключение на основной пул", exitIP, reason)
+			p.MarkShadowCooldown(exitIP, exitEP, 5*time.Minute)
 			p.ClearShadowYouTube()
 			return
 		}
@@ -5379,7 +5746,7 @@ func (p *Pool) probeAndHealStalledSlot(
 		hc := p.healthyCountLocked(p.maxSlots)
 		p.mu.RUnlock()
 		if !tun.Alive() || hc > 1 {
-			p.logf("WARN", "[heal] Слот %d (%s) завис (%s) — разрыв потоков и замена узла", slotIdx+1, exitIP, reason)
+			p.logf("WARN", "[heal] Слот %d (%s) завис (%s, err=%v, hosts=%d) — разрыв потоков и замена узла", slotIdx+1, exitIP, reason, err, distinctHosts)
 			sl.consecFails.Store(4)
 			p.evictAndReplaceSlot(slotIdx, expectedTunID)
 		} else {
@@ -5390,8 +5757,15 @@ func (p *Pool) probeAndHealStalledSlot(
 		return
 	}
 
+	if distinctHosts <= 1 {
+		sl.stallCount.Store(0)
+	}
 	p.stallHealCount.Add(1)
-	p.logf("INFO", "[heal] Зависание потока на слоте %d (%s) вылечено — трафик перенаправлен", slotIdx+1, reason)
+	if host != "" {
+		p.logf("INFO", "[heal] Поток %s на слоте %d завис (%s), но туннель здоров (%d мс) — слот сохранён", host, slotIdx+1, reason, rtt)
+	} else {
+		p.logf("INFO", "[heal] Зависание потока на слоте %d (%s) вылечено — туннель здоров (%d мс), слот сохранён", slotIdx+1, reason, rtt)
+	}
 }
 
 // SelectSlot pins a specific healthy slot as primary without interrupting existing connections.
@@ -5762,6 +6136,16 @@ func (p *Pool) Close() error {
 		}
 	}
 	p.mu.Unlock()
+
+	p.drainMu.Lock()
+	for id, dt := range p.drainingTuns {
+		if !transport.IsNil(dt) {
+			tunnels = append(tunnels, dt)
+		}
+		delete(p.drainingTuns, id)
+	}
+	p.drainingOrder = nil
+	p.drainMu.Unlock()
 
 	for _, c := range cancels {
 		c()

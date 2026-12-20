@@ -86,6 +86,7 @@ var (
 		"gosuslugi.com", "nalog.gov.ru", "cbr.ru",
 		"ozonusercontent.com", "wbstatic.net", "wildberries.com",
 		"kinopoisk.ru", "okko.tv", "ivi.ru",
+		"rus-api-bak.ot.miui.com", "ru.api.miui.com",
 	}
 	lanCIDRs = []netip.Prefix{
 		netip.MustParsePrefix("10.0.0.0/8"),
@@ -108,6 +109,7 @@ var (
 		netip.MustParsePrefix("91.108.56.0/22"),
 		netip.MustParsePrefix("91.105.192.0/23"),
 		netip.MustParsePrefix("185.76.151.0/24"),
+		netip.MustParsePrefix("95.161.76.0/24"),
 	}
 )
 
@@ -411,6 +413,11 @@ func IsStrictCleanHost(host string) bool {
 	if h == "" {
 		return false
 	}
+	for _, ex := range strictCleanExact {
+		if h == ex {
+			return true
+		}
+	}
 	for _, sfx := range strictCleanSuffixes {
 		if h == sfx || strings.HasSuffix(h, "."+sfx) {
 			return true
@@ -445,14 +452,19 @@ func normalizeHostForRole(host string) string {
 	return h
 }
 
+var strictCleanExact = []string{
+	"google.com",
+}
+
 var strictCleanSuffixes = []string{
 	// AI platforms (strict ASN / datacenter blocks)
 	"openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
 	"anthropic.com", "claude.ai", "gemini.google.com", "aistudio.google.com",
 	"generativelanguage.googleapis.com", "perplexity.ai", "copilot.microsoft.com",
 	"x.ai", "grok.com", "midjourney.com", "cursor.sh", "cursor.com",
-	// Search, accounts, anti-bot challenges
-	"google.com", "accounts.google.com", "recaptcha.net",
+	// Search, accounts, anti-bot challenges (exact google.com matched above; avoid mtalk/play/connectivitycheck)
+	"www.google.com", "accounts.google.com", "mail.google.com", "pay.google.com",
+	"myaccount.google.com", "colab.research.google.com", "recaptcha.net",
 	"challenges.cloudflare.com", "hcaptcha.com", "turnstile.cloudflare.com",
 	"appleid.apple.com", "login.microsoftonline.com", "login.live.com",
 	// Finance & payments

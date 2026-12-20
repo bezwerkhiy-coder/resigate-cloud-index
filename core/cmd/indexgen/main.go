@@ -7,8 +7,11 @@ import (
 	"encoding/hex"
 	"flag"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,7 +20,6 @@ import (
 	"resigate/core/internal/scanner"
 	"resigate/core/internal/split"
 	"resigate/core/internal/transport"
-	"strings"
 )
 
 func main() {
@@ -345,53 +347,152 @@ func main() {
 	fmt.Printf("OK: wrote %s (%d nodes, %d bytes gzip)\n", *outPath, len(idx.Nodes), len(gzBytes))
 }
 
-// selectDiverseCommunityNodes enforces protocol & country diversity quotas when picking top community nodes
-// for SignedIndexV1 so Hysteria2, VLESS-Reality, VLESS-CDN, and Trojan all remain represented.
+// selectDiverseCommunityNodes enforces protocol, country, REALITY pubkey, and /24 subnet diversity
+// quotas when picking top community nodes for SignedIndexV1, favoring RU-reachable European/443 endpoints.
 func selectDiverseCommunityNodes(verified []scanner.ProbedNode, limit int) []scanner.ProbedNode {
-	if len(verified) <= limit || limit <= 0 {
-		return verified
+	if limit <= 0 || len(verified) == 0 {
+		return nil
 	}
+	ranked := append([]scanner.ProbedNode(nil), verified...)
+	sort.SliceStable(ranked, func(i, j int) bool {
+		si, sj := indexCommunityRankScore(ranked[i]), indexCommunityRankScore(ranked[j])
+		if si != sj {
+			return si > sj
+		}
+		return ranked[i].TargetPingMs < ranked[j].TargetPingMs
+	})
+	if len(ranked) <= limit {
+		return ranked
+	}
+
 	quotas := map[string]int{
 		"hysteria2": limit * 30 / 100,
 		"vless":     limit * 50 / 100,
 		"extra":     limit * 20 / 100,
 	}
-	picked := make([]bool, len(verified))
+	const maxPerPubKey = 4
+	const maxPerSubnet24 = 3
+	maxPerCC := max(limit/5, 10)
+
+	picked := make([]bool, len(ranked))
 	protoCnt := make(map[string]int, 4)
 	ccCnt := make(map[string]int, 24)
+	pbkCnt := make(map[string]int, 24)
+	subCnt := make(map[string]int, 32)
 	out := make([]scanner.ProbedNode, 0, limit)
-	maxPerCC := max(limit/6, 6)
 
-	// Pass 1: Respect protocol quotas and per-country diversity ceiling.
-	for i, n := range verified {
+	canTake := func(n scanner.ProbedNode, enforceCC bool) (bool, string, string, string, string) {
+		b := scanner.ClassifyProtocolBucket(n.Candidate.Proto, "", n.Candidate.Source)
+		cc := strings.ToUpper(strings.TrimSpace(n.ExitCountryCC))
+		pbk := extractVlessPBK(n.Candidate.ProxyURI)
+		sub := ipv4Subnet24(n.Candidate.EntryIP)
+		if enforceCC && cc != "" && ccCnt[cc] >= maxPerCC {
+			return false, b, cc, pbk, sub
+		}
+		if pbk != "" && pbkCnt[pbk] >= maxPerPubKey {
+			return false, b, cc, pbk, sub
+		}
+		if sub != "" && subCnt[sub] >= maxPerSubnet24 {
+			return false, b, cc, pbk, sub
+		}
+		return true, b, cc, pbk, sub
+	}
+	markTaken := func(i int, n scanner.ProbedNode, b, cc, pbk, sub string) {
+		picked[i] = true
+		protoCnt[b]++
+		if cc != "" {
+			ccCnt[cc]++
+		}
+		if pbk != "" {
+			pbkCnt[pbk]++
+		}
+		if sub != "" {
+			subCnt[sub]++
+		}
+		out = append(out, n)
+	}
+
+	// Pass 1: Respect protocol, country, pubkey, and /24 quotas.
+	for i, n := range ranked {
 		if len(out) >= limit {
 			break
 		}
-		b := scanner.ClassifyProtocolBucket(n.Candidate.Proto, "", n.Candidate.Source)
+		ok, b, cc, pbk, sub := canTake(n, true)
+		if !ok {
+			continue
+		}
 		q := quotas[b]
 		if q <= 0 {
 			q = limit / 5
 		}
-		cc := strings.ToUpper(strings.TrimSpace(n.ExitCountryCC))
-		if protoCnt[b] < q && (cc == "" || ccCnt[cc] < maxPerCC) {
-			picked[i] = true
-			protoCnt[b]++
-			if cc != "" {
-				ccCnt[cc]++
-			}
-			out = append(out, n)
+		if protoCnt[b] < q {
+			markTaken(i, n, b, cc, pbk, sub)
 		}
 	}
-	// Pass 2: Fill remaining slots with fastest verified nodes.
-	for i, n := range verified {
+	// Pass 2: Fill remaining slots keeping pubkey, /24, and CC caps strictly enforced.
+	for i, n := range ranked {
 		if len(out) >= limit {
 			break
 		}
-		if !picked[i] {
-			out = append(out, n)
+		if picked[i] {
+			continue
+		}
+		if ok, b, cc, pbk, sub := canTake(n, true); ok {
+			markTaken(i, n, b, cc, pbk, sub)
+		}
+	}
+	// Pass 3: Relax only CC cap (still guarding against single-pubkey/subnet farms).
+	for i, n := range ranked {
+		if len(out) >= limit {
+			break
+		}
+		if picked[i] {
+			continue
+		}
+		if ok, b, cc, pbk, sub := canTake(n, false); ok {
+			markTaken(i, n, b, cc, pbk, sub)
 		}
 	}
 	return out
+}
+
+func indexCommunityRankScore(n scanner.ProbedNode) int {
+	score := n.SpeedKbps
+	if score > 25000 {
+		score = 25000 + (score-25000)/10
+	}
+	switch n.Candidate.Port {
+	case 443, 8443, 2053, 2083, 2087, 2096:
+		score += 2500
+	}
+	switch strings.ToUpper(strings.TrimSpace(n.ExitCountryCC)) {
+	case "DE", "NL", "FI", "SE", "LV", "LT", "EE", "PL", "FR", "GB", "CH", "CZ", "AT", "NO", "RO", "BG", "MD":
+		score += 2000
+	}
+	uriLow := strings.ToLower(n.Candidate.ProxyURI)
+	if n.Candidate.Port != 443 && strings.Contains(uriLow, "sni=cloudflare.com") {
+		score -= 4000
+	}
+	return score
+}
+
+func extractVlessPBK(rawURI string) string {
+	if rawURI == "" || !strings.Contains(strings.ToLower(rawURI), "pbk=") {
+		return ""
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURI))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(u.Query().Get("pbk"))
+}
+
+func ipv4Subnet24(ip string) string {
+	parts := strings.Split(strings.TrimSpace(ip), ".")
+	if len(parts) != 4 {
+		return ""
+	}
+	return parts[0] + "." + parts[1] + "." + parts[2]
 }
 
 func communityTransportKind(proto string) string {

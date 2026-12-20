@@ -27,6 +27,7 @@ import (
 	"net/netip"
 	"net/url"
 	"reflect"
+	"resigate/core/internal/netbridge"
 	"strconv"
 	"strings"
 	"sync"
@@ -402,8 +403,7 @@ func (v *VlessXHTTPSlot) dialSecuredBase(ctx context.Context) (net.Conn, error) 
 }
 
 func (v *VlessXHTTPSlot) dialSecuredBaseWithRaw(ctx context.Context) (net.Conn, net.Conn, error) {
-	d := net.Dialer{Timeout: 6 * time.Second}
-	raw, err := d.DialContext(ctx, "tcp", v.endpoint)
+	raw, err := netbridge.DirectDialContext(ctx, 6*time.Second, 20*time.Second, "tcp", v.endpoint)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -449,7 +449,7 @@ func (v *VlessXHTTPSlot) dialSecuredBaseWithRaw(ctx context.Context) (net.Conn, 
 		_ = raw.Close()
 		// Zero-overhead fallback: retry once with ClientHello fragmentation if plain TLS hit SNI DPI reset/EOF.
 		if ctx.Err() == nil && isLikelyDPIHandshakeReset(err) {
-			raw2, derr2 := d.DialContext(ctx, "tcp", v.endpoint)
+			raw2, derr2 := netbridge.DirectDialContext(ctx, 6*time.Second, 20*time.Second, "tcp", v.endpoint)
 			if derr2 != nil {
 				return nil, nil, err
 			}

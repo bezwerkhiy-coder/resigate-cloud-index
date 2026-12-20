@@ -1,9 +1,13 @@
 package transport
 
 import (
+	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
+	"io"
 	"testing"
+	"time"
 )
 
 func TestParseTrojanURICaseInsensitiveAndExtendedFields(t *testing.T) {
@@ -57,4 +61,75 @@ func TestParseTrojanURICaseInsensitiveAndExtendedFields(t *testing.T) {
 	if _, err := ParseTrojanURI("trojan://pass5@9.9.9.9:443?security=none"); err == nil {
 		t.Fatalf("expected error for unsupported security=none")
 	}
+}
+
+func TestTrojanDefaultALPNCompatibleWithHTTP11AndNoALPNServers(t *testing.T) {
+	runCase := func(name string, nextProtos []string, strictNoALPN bool) {
+		t.Helper()
+		tlsCfg := makeSelfSignedTLSConfig(t, "127.0.0.1", nextProtos)
+		if strictNoALPN {
+			tlsCfg.NextProtos = nil
+		}
+		ln, err := tls.Listen("tcp", "127.0.0.1:0", tlsCfg)
+		if err != nil {
+			t.Fatalf("%s listen: %v", name, err)
+		}
+		defer ln.Close()
+
+		srvErr := make(chan error, 1)
+		go func() {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				srvErr <- aerr
+				return
+			}
+			defer c.Close()
+			if tc, ok := c.(*tls.Conn); ok {
+				if herr := tc.Handshake(); herr != nil {
+					srvErr <- herr
+					return
+				}
+			}
+			// Read Trojan header: 56B hash + \r\n + cmd(1) + atyp(1=ipv4) + 4B ip + 2B port + \r\n = 66 bytes.
+			var hdr [66]byte
+			if _, rerr := io.ReadFull(c, hdr[:]); rerr != nil {
+				srvErr <- rerr
+				return
+			}
+			_, _ = c.Write([]byte("OK"))
+			srvErr <- nil
+		}()
+
+		uri := "trojan://secret@" + ln.Addr().String() + "?security=tls&sni=127.0.0.1&allowInsecure=1#Test"
+		cfg, err := ParseTrojanURI(uri)
+		if err != nil {
+			t.Fatalf("%s parse: %v", name, err)
+		}
+		slot, err := NewTrojanSlot(cfg)
+		if err != nil {
+			t.Fatalf("%s slot: %v", name, err)
+		}
+		defer slot.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		conn, err := slot.DialContext(ctx, "tcp", "1.1.1.1:443")
+		if err != nil {
+			t.Fatalf("%s DialContext failed: %v", name, err)
+		}
+		defer conn.Close()
+		var buf [2]byte
+		if _, err := io.ReadFull(conn, buf[:]); err != nil {
+			t.Fatalf("%s read reply: %v", name, err)
+		}
+		if string(buf[:]) != "OK" {
+			t.Fatalf("%s unexpected reply: %q", name, string(buf[:]))
+		}
+		if err := <-srvErr; err != nil {
+			t.Fatalf("%s server err: %v", name, err)
+		}
+	}
+
+	runCase("http1.1-only", []string{"http/1.1"}, false)
+	runCase("no-alpn", nil, true)
 }

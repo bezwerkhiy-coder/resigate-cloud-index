@@ -29,7 +29,15 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
 
-var globalPluginSlotSeq atomic.Uint64
+var (
+	globalPluginSlotSeq  atomic.Uint64
+	flagTransportLowRAM  atomic.Bool
+)
+
+// SetLowRAMMode caps per-slot L3 gVisor TCP buffers and channel queue depth on <=2 GB Android TVs.
+func SetLowRAMMode(enabled bool) {
+	flagTransportLowRAM.Store(enabled)
+}
 
 func init() {
 	globalPluginSlotSeq.Store(100000)
@@ -43,8 +51,9 @@ func NextSlotID() uint64 {
 const l3StackNICID = tcpip.NICID(1)
 
 type l3DNSEntry struct {
-	addrs     []string
-	expiresAt time.Time
+	addrs      []string
+	expiresAt  time.Time
+	staleUntil time.Time
 }
 
 // L3Stack is a reusable gVisor userspace IPv4/TCP/UDP stack for L3 packet transports (e.g. MASQUE CONNECT-IP).
@@ -83,8 +92,24 @@ func NewL3Stack(localIP netip.Addr, dnsServers []netip.Addr, mtu int) (*L3Stack,
 	_ = stk.SetTransportProtocolOption(tcp.ProtocolNumber, &sackOpt)
 	modRcv := tcpip.TCPModerateReceiveBufferOption(true)
 	_ = stk.SetTransportProtocolOption(tcp.ProtocolNumber, &modRcv)
+	noDelay := tcpip.TCPDelayEnabled(false)
+	_ = stk.SetTransportProtocolOption(tcp.ProtocolNumber, &noDelay)
+	sndDefault, sndMax := 256*1024, 1024*1024
+	rcvDefault, rcvMax := 256*1024, 1024*1024
+	chanSize := 1024
+	if flagTransportLowRAM.Load() {
+		sndDefault, sndMax = 96*1024, 384*1024
+		rcvDefault, rcvMax = 96*1024, 384*1024
+		chanSize = 512
+	}
+	sndRange := tcpip.TCPSendBufferSizeRangeOption{Min: 4096, Default: sndDefault, Max: sndMax}
+	_ = stk.SetTransportProtocolOption(tcp.ProtocolNumber, &sndRange)
+	rcvRange := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4096, Default: rcvDefault, Max: rcvMax}
+	_ = stk.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvRange)
+	rackOpt := tcpip.TCPRACKLossDetection
+	_ = stk.SetTransportProtocolOption(tcp.ProtocolNumber, &rackOpt)
 
-	ep := channel.New(1024, uint32(mtu), "")
+	ep := channel.New(chanSize, uint32(mtu), "")
 	if err := stk.CreateNIC(l3StackNICID, ep); err != nil {
 		ep.Close()
 		stk.Close()
@@ -213,7 +238,7 @@ func (s *L3Stack) LookupIPv4Cached(host string) ([4]byte, bool) {
 	s.dnsMu.Lock()
 	ent, ok := s.dnsCache[key]
 	s.dnsMu.Unlock()
-	if !ok || len(ent.addrs) == 0 || time.Now().After(ent.expiresAt) {
+	if !ok || len(ent.addrs) == 0 || time.Now().After(ent.staleUntil) {
 		return [4]byte{}, false
 	}
 	for _, a := range ent.addrs {
@@ -236,9 +261,22 @@ func (s *L3Stack) LookupHost(ctx context.Context, host string) ([]string, error)
 	s.dnsMu.Lock()
 	ent, ok := s.dnsCache[h]
 	s.dnsMu.Unlock()
-	if ok && now.Before(ent.expiresAt) && len(ent.addrs) > 0 {
-		return append([]string(nil), ent.addrs...), nil
+	if ok && len(ent.addrs) > 0 && now.Before(ent.staleUntil) {
+		out := append([]string(nil), ent.addrs...)
+		if !now.Before(ent.expiresAt) {
+			go func(hostCopy string) {
+				bgCtx, bgCancel := context.WithTimeout(context.Background(), 2200*time.Millisecond)
+				_, _ = s.lookupHostUncached(bgCtx, hostCopy)
+				bgCancel()
+			}(h)
+		}
+		return out, nil
 	}
+	return s.lookupHostUncached(ctx, h)
+}
+
+func (s *L3Stack) lookupHostUncached(ctx context.Context, h string) ([]string, error) {
+	now := time.Now()
 
 	q := buildDNSQueryA(h)
 	rCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
@@ -310,6 +348,19 @@ func (s *L3Stack) LookupHost(ctx context.Context, host string) ([]string, error)
 		}
 	}
 	if len(addrs) == 0 {
+		if ctx.Err() == nil {
+			tCtx, tCancel := context.WithTimeout(ctx, 2200*time.Millisecond)
+			tcpAddrs, tcpErr := lookupHostOverTunnelTCP(tCtx, s.DialContext, h)
+			tCancel()
+			if tcpErr == nil && len(tcpAddrs) > 0 {
+				addrs = tcpAddrs
+				ttl = 60 * time.Second
+			} else if tcpErr != nil && lastErr == nil {
+				lastErr = tcpErr
+			}
+		}
+	}
+	if len(addrs) == 0 {
 		if lastErr == nil {
 			lastErr = errors.New("no A records")
 		}
@@ -322,7 +373,7 @@ func (s *L3Stack) LookupHost(ctx context.Context, host string) ([]string, error)
 	if len(s.dnsCache) > 256 {
 		clear(s.dnsCache)
 	}
-	s.dnsCache[h] = l3DNSEntry{addrs: addrs, expiresAt: now.Add(ttl)}
+	s.dnsCache[h] = l3DNSEntry{addrs: addrs, expiresAt: now.Add(ttl), staleUntil: now.Add(15 * time.Minute)}
 	s.dnsMu.Unlock()
 	return addrs, nil
 }

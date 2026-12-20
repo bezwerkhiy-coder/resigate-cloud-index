@@ -159,13 +159,49 @@ func (f *FlowProfileCache) Classify(host string, dstPort uint16, isUDP bool) Tra
 	return ClassDefault
 }
 
-// RecordShortFlow tracks rapid small requests to detect social/messenger media feed bursts (>=5 flows in 10s).
+var shortFlowIgnoreSuffixes = []string{
+	"googleapis.com", "gstatic.com", "miui.com", "xiaomi.com", "apple.com",
+}
+
+func isShortFlowIgnoredHost(h string) bool {
+	if IsStrictCleanHost(h) {
+		return true
+	}
+	for _, sfx := range shortFlowIgnoreSuffixes {
+		if h == sfx || strings.HasSuffix(h, "."+sfx) {
+			return true
+		}
+	}
+	return false
+}
+
+var videoCDNHostTokens = []string{
+	"video", "stream", "hls", "dash", "media", "vod", "cdn",
+	"akamaized", "cloudfront", "fastly", "fbcdn", "cdninstagram", "tiktok", "ttvnw",
+}
+
+func isLikelyVideoCDNHost(h string) bool {
+	if h == "" {
+		return false
+	}
+	if IsStreamingOrCDNHost(h) {
+		return true
+	}
+	for _, tok := range videoCDNHostTokens {
+		if strings.Contains(h, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// RecordShortFlow tracks rapid small requests to detect social/messenger media feed bursts (>=8 flows in 8s).
 func (f *FlowProfileCache) RecordShortFlow(host string) TrafficClass {
 	if f == nil {
 		return ClassDefault
 	}
 	h := normalizeHostForRole(host)
-	if h == "" {
+	if h == "" || isShortFlowIgnoredHost(h) {
 		return ClassDefault
 	}
 	now := time.Now()
@@ -176,13 +212,13 @@ func (f *FlowProfileCache) RecordShortFlow(host string) TrafficClass {
 	}
 	w := f.bursts[h]
 	if now.After(w.resetAt) {
-		w = burstWindow{count: 1, resetAt: now.Add(10 * time.Second)}
+		w = burstWindow{count: 1, resetAt: now.Add(8 * time.Second)}
 	} else {
 		w.count++
 	}
 	f.bursts[h] = w
-	if w.count >= 5 {
-		f.putLocked(h, ClassSocialBurst, 15*time.Minute, now)
+	if w.count >= 8 {
+		f.putLocked(h, ClassSocialBurst, 5*time.Minute, now)
 		return ClassSocialBurst
 	}
 	return ClassDefault
@@ -190,7 +226,7 @@ func (f *FlowProfileCache) RecordShortFlow(host string) TrafficClass {
 
 // ClassifyMidStream promotes an active, still-open flow from ClassDefault into BULK_DOWNLOAD
 // or VIDEO_STREAM before it closes so concurrent Telegram/Instagram bursts dodge saturated slots immediately.
-// Triggers early bulk classification at >=1.2s / >=1 MiB when RX heavily dominates TX.
+// Preserves 4K video CDNs as ClassVideoStream rather than demoting them into ClassBulkDownload.
 func (f *FlowProfileCache) ClassifyMidStream(host string, rxBytes, txBytes uint64, dur time.Duration) TrafficClass {
 	if dur < 1200*time.Millisecond || rxBytes < 512*1024 {
 		return ClassDefault
@@ -200,7 +236,17 @@ func (f *FlowProfileCache) ClassifyMidStream(host string, rxBytes, txBytes uint6
 		return ClassStrictClean
 	}
 	now := time.Now()
-	if rxBytes >= 4*1024*1024 && rxBytes > txBytes*8 {
+	isVideoCDN := isLikelyVideoCDNHost(h)
+	ms := uint64(dur.Milliseconds())
+	if isVideoCDN && ((ms > 0 && (rxBytes*8)/ms >= 1500) || rxBytes >= 4*1024*1024) {
+		if f != nil && h != "" {
+			f.mu.Lock()
+			f.putLocked(h, ClassVideoStream, 20*time.Minute, now)
+			f.mu.Unlock()
+		}
+		return ClassVideoStream
+	}
+	if !isVideoCDN && rxBytes >= 8*1024*1024 && rxBytes > txBytes*15 {
 		if f != nil && h != "" {
 			f.mu.Lock()
 			f.putLocked(h, ClassBulkDownload, 20*time.Minute, now)
@@ -208,14 +254,13 @@ func (f *FlowProfileCache) ClassifyMidStream(host string, rxBytes, txBytes uint6
 		}
 		return ClassBulkDownload
 	}
-	// Fast 1.2s–3s bulk protection: shield concurrent social/messaging traffic immediately while transfer streams.
+	// Fast 1.2s–3s bulk protection for unknown non-video downloads only.
 	if dur < 3*time.Second {
-		if rxBytes >= 1*1024*1024 && rxBytes > txBytes*10 {
+		if !isVideoCDN && rxBytes >= 2*1024*1024 && rxBytes > txBytes*15 {
 			return ClassBulkDownload
 		}
 		return ClassDefault
 	}
-	ms := uint64(dur.Milliseconds())
 	if ms > 0 {
 		kbps := (rxBytes * 8) / ms
 		if kbps >= 1500 {
@@ -411,14 +456,21 @@ func (f *FlowProfileCache) RecordTransferCompleted(host string, rxBytes, txBytes
 	if rxBytes >= 20*1024 && rxBytes <= 450*1024 && dur < 5*time.Second {
 		return f.RecordShortFlow(h)
 	}
-	if rxBytes >= 4*1024*1024 && rxBytes > txBytes*10 {
+	isVideoCDN := isLikelyVideoCDNHost(h)
+	ms := uint64(dur.Milliseconds())
+	if isVideoCDN && ((ms > 0 && (rxBytes*8)/ms >= 1500) || rxBytes >= 4*1024*1024) {
+		f.mu.Lock()
+		f.putLocked(h, ClassVideoStream, 20*time.Minute, now)
+		f.mu.Unlock()
+		return ClassVideoStream
+	}
+	if !isVideoCDN && rxBytes >= 8*1024*1024 && rxBytes > txBytes*15 {
 		f.mu.Lock()
 		f.putLocked(h, ClassBulkDownload, 20*time.Minute, now)
 		f.mu.Unlock()
 		return ClassBulkDownload
 	}
 	if dur >= 3*time.Second {
-		ms := uint64(dur.Milliseconds())
 		if ms > 0 {
 			kbps := (rxBytes * 8) / ms
 			if kbps >= 1500 {

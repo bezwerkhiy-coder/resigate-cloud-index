@@ -358,13 +358,14 @@ func TestHandleWarpSlotDiedCleansNodeDeletesAccountsAndDemotesEndpoint(t *testin
 	}
 	eng.mu.Unlock()
 
+	// First ordinary tunnel_closed preserves cached WARP credentials (only removes dead probed node & demotes endpoint).
 	eng.handleWarpSlotDied("162.159.195.1:500", "warp_awg", "tunnel_closed")
 
-	if _, err := os.Stat(filepath.Join(dir, "warp_wg_account.json")); !os.IsNotExist(err) {
-		t.Fatalf("expected warp_wg_account.json deleted on WARP death, err=%v", err)
+	if _, err := os.Stat(filepath.Join(dir, "warp_wg_account.json")); err != nil {
+		t.Fatalf("expected warp_wg_account.json preserved on first tunnel_closed, err=%v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "warp_account.json")); !os.IsNotExist(err) {
-		t.Fatalf("expected warp_account.json deleted on WARP death, err=%v", err)
+	if _, err := os.Stat(filepath.Join(dir, "warp_account.json")); err != nil {
+		t.Fatalf("expected warp_account.json preserved on first tunnel_closed, err=%v", err)
 	}
 	eng.mu.RLock()
 	remaining := len(eng.probedNodes)
@@ -376,6 +377,14 @@ func TestHandleWarpSlotDiedCleansNodeDeletesAccountsAndDemotesEndpoint(t *testin
 	failed := eng.failedWarpEndpointsCopy()
 	if len(failed) != 1 || failed[0] != "162.159.195.1:500" {
 		t.Fatalf("expected failed WARP endpoint recorded, got %v", failed)
+	}
+	// auth_error (or streak >= 3) deletes cached WARP accounts cleanly.
+	eng.handleWarpSlotDied("162.159.195.1:500", "warp_awg", "auth_error")
+	if _, err := os.Stat(filepath.Join(dir, "warp_wg_account.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected warp_wg_account.json deleted on auth_error, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "warp_account.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected warp_account.json deleted on auth_error, err=%v", err)
 	}
 	if warpRegenBackoffSec(0) != 60 || warpRegenBackoffSec(1) != 300 || warpRegenBackoffSec(2) != 900 || warpRegenBackoffSec(3) != 1800 {
 		t.Fatalf("unexpected warpRegenBackoffSec progression: %d %d %d %d",

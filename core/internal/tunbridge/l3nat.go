@@ -458,6 +458,12 @@ func (t *L3NatTable) RemoveOutbound(key l3OutKey) {
 }
 
 func (t *L3NatTable) RemoveTunnel(tunnelID uint64) {
+	_ = t.RemoveTunnelReturning(tunnelID)
+}
+
+// RemoveTunnelReturning removes all NAT bindings for tunnelID and returns the removed entries
+// so callers can send TCP RSTs after a graceful tunnel drain finishes.
+func (t *L3NatTable) RemoveTunnelReturning(tunnelID uint64) []L3NatEntry {
 	var removed []L3NatEntry
 	t.mu.Lock()
 	cb := t.onRemove
@@ -470,6 +476,7 @@ func (t *L3NatTable) RemoveTunnel(tunnelID uint64) {
 	}
 	t.mu.Unlock()
 	notifyRemovedNAT(cb, removed)
+	return removed
 }
 
 func (t *L3NatTable) PruneExpired() {
@@ -495,7 +502,7 @@ func (t *L3NatTable) PopStalledFlows(now time.Time, synTimeout, dataTimeout time
 		}
 		idleRx := now.Sub(e.lastRxAt)
 		isSynStall := e.synOnly && e.txPktsSinceRx >= 2 && idleRx >= synTimeout
-		isDataStall := !e.synOnly && e.txPktsSinceRx >= 3 && idleRx >= dataTimeout
+		isDataStall := !e.synOnly && e.txPktsSinceRx >= 4 && idleRx >= dataTimeout
 		if isSynStall || isDataStall {
 			stalled = append(stalled, *e)
 			delete(t.inbound, l3InKey{e.TunnelID, e.NatPort, e.RealDstIP, e.OrigDstPort})

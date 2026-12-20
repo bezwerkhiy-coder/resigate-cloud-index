@@ -29,8 +29,8 @@ func TestFlowProfileClassifierAndRUBankDomains(t *testing.T) {
 		t.Fatalf("expected ClassVoiceGame for non-443/53 UDP, got %v", got)
 	}
 
-	// Behavioral learning: >4 MB with RX > 10*TX upgrades custom host to ClassBulkDownload.
-	cls := fc.RecordTransferCompleted("dl.custom-host.org", 6*1024*1024, 128*1024, 4*time.Second)
+	// Behavioral learning: >8 MB with RX > 15*TX upgrades non-video custom host to ClassBulkDownload.
+	cls := fc.RecordTransferCompleted("dl.custom-host.org", 9*1024*1024, 128*1024, 4*time.Second)
 	if cls != ClassBulkDownload {
 		t.Fatalf("expected learned ClassBulkDownload, got %v", cls)
 	}
@@ -38,12 +38,12 @@ func TestFlowProfileClassifierAndRUBankDomains(t *testing.T) {
 		t.Fatalf("expected cached ClassBulkDownload, got %v", got)
 	}
 
-	// Behavioral learning: 5 quick small flows upgrade host to ClassSocialBurst.
-	for i := 0; i < 5; i++ {
+	// Behavioral learning: 8 quick small flows in 8s upgrade host to ClassSocialBurst.
+	for i := 0; i < 8; i++ {
 		fc.RecordTransferCompleted("feed.custom-social.net", 64*1024, 2*1024, 200*time.Millisecond)
 	}
 	if got := fc.Classify("feed.custom-social.net", 443, false); got != ClassSocialBurst {
-		t.Fatalf("expected learned ClassSocialBurst after 5 bursts, got %v", got)
+		t.Fatalf("expected learned ClassSocialBurst after 8 bursts, got %v", got)
 	}
 
 	// Mid-stream behavioral promotion before flow finishes (video & bulk on unknown CDNs).
@@ -53,8 +53,8 @@ func TestFlowProfileClassifierAndRUBankDomains(t *testing.T) {
 	if got := fc.Classify("live-hls.unknown-tv.net", 443, false); got != ClassVideoStream {
 		t.Fatalf("expected mid-stream promoted video host cached, got %v", got)
 	}
-	if got := fc.ClassifyMidStream("mirror.iso-files.org", 5*1024*1024, 64*1024, 4*time.Second); got != ClassBulkDownload {
-		t.Fatalf("expected mid-stream ClassBulkDownload (>4MB RX>>TX), got %v", got)
+	if got := fc.ClassifyMidStream("mirror.iso-files.org", 9*1024*1024, 64*1024, 4*time.Second); got != ClassBulkDownload {
+		t.Fatalf("expected mid-stream ClassBulkDownload (>8MB RX>>TX), got %v", got)
 	}
 	if got := fc.Classify("mirror.iso-files.org", 443, false); got != ClassBulkDownload {
 		t.Fatalf("expected mid-stream promoted bulk host cached, got %v", got)
@@ -84,9 +84,9 @@ func TestFlowProfileClassifierAndRUBankDomains(t *testing.T) {
 		t.Fatal("youtube.com must not match IsRUBankOrPaymentHost")
 	}
 
-	// Early 1.2s / 1 MiB bulk offload & Android App/Early-UDP classifiers.
-	if got := fc.ClassifyMidStream("fast-mirror.example.org", 1500*1024, 32*1024, 1500*time.Millisecond); got != ClassBulkDownload {
-		t.Fatalf("expected early 1.2s/1MB bulk promotion, got %v", got)
+	// Early 1.2s / 2 MiB bulk offload & Android App/Early-UDP classifiers.
+	if got := fc.ClassifyMidStream("fast-mirror.example.org", 2200*1024, 32*1024, 1500*time.Millisecond); got != ClassBulkDownload {
+		t.Fatalf("expected early 1.2s/2MB bulk promotion, got %v", got)
 	}
 	if got := ClassifyApp("org.telegram.messenger", false); got != ClassSocialBurst {
 		t.Fatalf("expected ClassSocialBurst for Telegram TCP, got %v", got)

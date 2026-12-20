@@ -183,6 +183,7 @@ type Config struct {
 	DNSServers    []string // Ordered upstream DNS list (with TLS DoT + fallback)
 	BlockQUIC     bool     // Drop UDP/443 so browsers/YouTube use TCP+SNI with first-packet failover
 	KillSwitch    bool
+	LowRAMMode    bool
 	Gateway       *gateway.Gateway
 	Pool          *pool.Pool
 	Router        *split.Router
@@ -237,14 +238,24 @@ func Start(cfg Config) (*Bridge, error) {
 	_ = stk.SetTransportProtocolOption(tcp.ProtocolNumber, &modRcv)
 	noDelay := tcpip.TCPDelayEnabled(false)
 	_ = stk.SetTransportProtocolOption(tcp.ProtocolNumber, &noDelay)
-	sndRange := tcpip.TCPSendBufferSizeRangeOption{Min: 4096, Default: 256 * 1024, Max: 2 * 1024 * 1024}
+	sndDefault, sndMax := 256*1024, 2*1024*1024
+	rcvDefault, rcvMax := 256*1024, 2*1024*1024
+	chanSize := 2048
+	tcpFwdInflight := 4096
+	if cfg.LowRAMMode {
+		sndDefault, sndMax = 128*1024, 512*1024
+		rcvDefault, rcvMax = 128*1024, 512*1024
+		chanSize = 1024
+		tcpFwdInflight = 1024
+	}
+	sndRange := tcpip.TCPSendBufferSizeRangeOption{Min: 4096, Default: sndDefault, Max: sndMax}
 	_ = stk.SetTransportProtocolOption(tcp.ProtocolNumber, &sndRange)
-	rcvRange := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4096, Default: 256 * 1024, Max: 2 * 1024 * 1024}
+	rcvRange := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4096, Default: rcvDefault, Max: rcvMax}
 	_ = stk.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvRange)
 	rackOpt := tcpip.TCPRACKLossDetection
 	_ = stk.SetTransportProtocolOption(tcp.ProtocolNumber, &rackOpt)
 
-	ep := channel.New(4096, uint32(mtu), "")
+	ep := channel.New(chanSize, uint32(mtu), "")
 	const nicID = tcpip.NICID(1)
 	if err := stk.CreateNIC(nicID, ep); err != nil {
 		ep.Close()
@@ -321,8 +332,8 @@ func Start(cfg Config) (*Bridge, error) {
 		}
 	})
 
-	// Balanced 256KB initial window (auto-tunes up to 2MB via ModerateReceiveBuffer without buffering stalls).
-	tcpFwd := tcp.NewForwarder(stk, 256*1024, 4096, b.handleTCPForward)
+	// Balanced initial window (auto-tunes up to 2MB on normal / 512KB on LowRAM via ModerateReceiveBuffer).
+	tcpFwd := tcp.NewForwarder(stk, rcvDefault, tcpFwdInflight, b.handleTCPForward)
 	stk.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
 
 	udpFwd := udp.NewForwarder(stk, b.handleUDPForward)
@@ -592,25 +603,27 @@ func (b *Bridge) pruneNATLoop() {
 			now := time.Now()
 			if b.l3nat != nil {
 				b.l3nat.PruneExpired()
-				stalled := b.l3nat.PopStalledFlows(now, 4*time.Second, 6*time.Second)
+				stalled := b.l3nat.PopStalledFlows(now, 5*time.Second, 10*time.Second)
 				if len(stalled) > 0 {
-					notifiedSlots := make(map[int]struct{}, len(stalled))
+					type slotHostKey struct {
+						slotIdx int
+						host    string
+					}
+					notified := make(map[slotHostKey]struct{}, len(stalled))
 					for i := range stalled {
 						e := &stalled[i]
 						if rst := e.ResetPacket(); len(rst) > 0 {
 							_ = b.writeRawTun(rst)
 						}
-						if e.IsSynOnly() {
-							b.natMu.Lock()
-							k := l3OutKey{srcIP: e.OrigSrcIP, srcPort: e.OrigSrcPort, dstIP: e.OrigDstIP, dstPort: e.OrigDstPort}
-							b.natBypassFlows[k] = now.Add(10 * time.Second)
-							b.natMu.Unlock()
-						}
-						notifiedSlots[e.SlotIdx] = struct{}{}
+						b.natMu.Lock()
+						k := l3OutKey{srcIP: e.OrigSrcIP, srcPort: e.OrigSrcPort, dstIP: e.OrigDstIP, dstPort: e.OrigDstPort}
+						b.natBypassFlows[k] = now.Add(15 * time.Second)
+						b.natMu.Unlock()
+						notified[slotHostKey{slotIdx: e.SlotIdx, host: e.Host}] = struct{}{}
 					}
 					if b.pool != nil {
-						for sIdx := range notifiedSlots {
-							go b.pool.RecordSlotStall(sIdx, "l3nat_blackhole")
+						for sh := range notified {
+							go b.pool.RecordSlotStallForHost(sh.slotIdx, "l3nat_blackhole", sh.host)
 						}
 					}
 				}
@@ -646,6 +659,25 @@ func (b *Bridge) pruneNATLoop() {
 			b.natMu.Unlock()
 		}
 	}
+}
+
+// RemoveDrainedTunnel cleans up L3 NAT bindings and demux registration for a tunnel
+// that finished graceful draining (sending RSTs only to still-open flows on that tunnelID).
+func (b *Bridge) RemoveDrainedTunnel(tunID uint64) {
+	if b == nil || tunID == 0 {
+		return
+	}
+	if b.l3nat != nil {
+		removed := b.l3nat.RemoveTunnelReturning(tunID)
+		for i := range removed {
+			if rst := removed[i].ResetPacket(); len(rst) > 0 {
+				_ = b.writeRawTun(rst)
+			}
+		}
+	}
+	b.natMu.Lock()
+	delete(b.regNatTuns, tunID)
+	b.natMu.Unlock()
 }
 
 // FlushSlotNAT immediately terminates all L3 NAT Fast-Path flows bound to slotIdx
@@ -1064,7 +1096,7 @@ func (b *Bridge) tryHandleFastPathNAT(pkt []byte) bool {
 	key := l3OutKey{srcIP: srcIP, srcPort: srcPort, dstIP: dstIP, dstPort: dstPort}
 
 	if entry, found := b.l3nat.LookupOutboundPktBytes(key, isFinRst, isSYN, hasPayload, payloadBytes, clientAck); found {
-		rawTun, hasRaw := b.pool.GetRawL3(entry.SlotIdx)
+		rawTun, hasRaw := b.pool.GetRawL3ByID(entry.SlotIdx, entry.TunnelID)
 		if hasRaw && rawTun.ID() == entry.TunnelID {
 			out := make([]byte, totalLen)
 			copy(out, pkt[:totalLen])
@@ -1107,6 +1139,13 @@ func (b *Bridge) tryHandleFastPathNAT(pkt []byte) bool {
 	if b.gateway != nil {
 		if cls := b.gateway.Classifier(); cls != nil {
 			flowClass = cls.Classify(dom, dstPort, false)
+		}
+	}
+	if flowClass == split.ClassDefault {
+		if pkg := netbridge.LookupRecentIPPackage(dstAddr.String()); pkg != "" {
+			if ac := split.ClassifyApp(pkg, false); ac != split.ClassDefault {
+				flowClass = ac
+			}
 		}
 	}
 	slots := b.pool.OrderedSlotsForClass(dom, flowClass, lbMode)

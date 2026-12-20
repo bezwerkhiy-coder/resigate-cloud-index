@@ -66,16 +66,16 @@ func TestL3NatPopStalledFlowsAndFlushSlotFlows(t *testing.T) {
 	tbl.outbound[k1].lastTxAt = time.Now().Add(-1 * time.Second)
 	tbl.mu.Unlock()
 
-	// 2. Active mid-stream data blackhole: server previously replied, then 3 outbound packets got zero RX for 6s.
+	// 2. Active mid-stream data blackhole: server previously replied, then 4 outbound packets got zero RX for 10s.
 	if _, ok := tbl.InsertWithClassSeq(origSrc, 50002, origDst, 443, realDst, tunLoc, 1240, 2, 100, 1, 888); !ok {
 		t.Fatal("InsertWithClassSeq e2 failed")
 	}
 	k2 := l3OutKey{origSrc, 50002, origDst, 443}
 	tbl.mu.Lock()
 	tbl.outbound[k2].synOnly = false
-	tbl.outbound[k2].lastRxAt = time.Now().Add(-7 * time.Second)
+	tbl.outbound[k2].lastRxAt = time.Now().Add(-11 * time.Second)
 	tbl.outbound[k2].lastTxAt = time.Now().Add(-1 * time.Second)
-	tbl.outbound[k2].txPktsSinceRx = 3
+	tbl.outbound[k2].txPktsSinceRx = 4
 	tbl.outbound[k2].lastClientAck = 424242
 	tbl.mu.Unlock()
 
@@ -90,7 +90,7 @@ func TestL3NatPopStalledFlowsAndFlushSlotFlows(t *testing.T) {
 	tbl.outbound[k3].lastTxAt = time.Now()
 	tbl.mu.Unlock()
 
-	stalled := tbl.PopStalledFlows(time.Now(), 4*time.Second, 6*time.Second)
+	stalled := tbl.PopStalledFlows(time.Now(), 5*time.Second, 10*time.Second)
 	if len(stalled) != 2 {
 		t.Fatalf("expected 2 stalled flows popped, got %d", len(stalled))
 	}

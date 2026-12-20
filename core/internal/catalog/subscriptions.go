@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strconv"
+	"resigate/core/internal/netbridge"
 	"strings"
 	"sync"
 	"time"
@@ -232,6 +233,9 @@ func FetchSubscription(
 		fCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		tr := &http.Transport{
+			DialContext: func(dCtx context.Context, network, address string) (net.Conn, error) {
+				return netbridge.DirectDialContext(dCtx, 4*time.Second, 20*time.Second, network, address)
+			},
 			DisableKeepAlives:     true,
 			TLSHandshakeTimeout:   3 * time.Second,
 			ResponseHeaderTimeout: timeout,

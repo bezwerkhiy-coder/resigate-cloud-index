@@ -367,7 +367,7 @@ func TestOVPNNetStackServeStaleAndHedgeConstants(t *testing.T) {
 	if ovpnDNSHedgeDelay != 160*time.Millisecond {
 		t.Fatalf("expected ovpnDNSHedgeDelay=160ms, got %v", ovpnDNSHedgeDelay)
 	}
-	if ovpnDNSFreshTTL != 60*time.Second || ovpnDNSStaleGrace != 10*time.Minute {
+	if ovpnDNSFreshTTL != 60*time.Second || ovpnDNSStaleGrace != 20*time.Minute {
 		t.Fatalf("unexpected TTLs: fresh=%v stale=%v", ovpnDNSFreshTTL, ovpnDNSStaleGrace)
 	}
 	ns, err := newOVPNNetStack(netip.MustParseAddr("10.211.1.10"), []netip.Addr{

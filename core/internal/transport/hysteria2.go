@@ -145,6 +145,51 @@ func ParseHysteria2MPorts(spec string) []int {
 	return out
 }
 
+// sanitizeHysteria2SNI cleans malformed/double-encoded query SNIs found in public feeds
+// (e.g. "off%2Cjp%2Cjp", "www.bing.com%2Ckr", "https://t.me/...", "127.0.0.1").
+func sanitizeHysteria2SNI(rawSNI, host string) string {
+	s := strings.TrimSpace(rawSNI)
+	for i := 0; i < 2 && strings.ContainsRune(s, '%'); i++ {
+		if unesc, err := url.QueryUnescape(s); err == nil && unesc != s {
+			s = strings.TrimSpace(unesc)
+		} else {
+			break
+		}
+	}
+	if low := strings.ToLower(s); strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
+		if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
+			s = strings.TrimSpace(u.Hostname())
+		} else {
+			s = ""
+		}
+	}
+	if cut := strings.IndexAny(s, ",# \t\r\n/"); cut >= 0 {
+		s = strings.TrimSpace(s[:cut])
+	}
+	low := strings.ToLower(s)
+	if s == "" || low == "off" || low == "none" || low == "null" || low == "localhost" || low == "127.0.0.1" {
+		s = ""
+	}
+	if s != "" {
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == ':'
+			if !ok {
+				s = ""
+				break
+			}
+		}
+	}
+	if s != "" {
+		return s
+	}
+	cleanHost := strings.Trim(strings.TrimSpace(host), "[]")
+	if _, err := netip.ParseAddr(cleanHost); err == nil {
+		return ""
+	}
+	return cleanHost
+}
+
 // ParseHysteria2URI parses hy2:// or hysteria2:// links.
 func ParseHysteria2URI(raw string) (*Hysteria2Config, error) {
 	clean := strings.TrimSpace(raw)
@@ -170,10 +215,7 @@ func ParseHysteria2URI(raw string) (*Hysteria2Config, error) {
 		auth = auth + ":" + pass
 	}
 	q := u.Query()
-	sni := strings.TrimSpace(q.Get("sni"))
-	if sni == "" {
-		sni = host
-	}
+	sni := sanitizeHysteria2SNI(q.Get("sni"), host)
 	obfs := strings.ToLower(strings.TrimSpace(q.Get("obfs")))
 	obfsPass := q.Get("obfs-password")
 	if obfs == "salamander" && obfsPass == "" {
@@ -455,7 +497,15 @@ func (h *Hysteria2Slot) watchQUICDone() {
 }
 
 func (h *Hysteria2Slot) dialAndAuth(ctx context.Context) error {
-	rAddr, err := net.ResolveUDPAddr("udp", h.endpoint)
+	epAddr := h.endpoint
+	if host, port, err := net.SplitHostPort(epAddr); err == nil {
+		if _, perr := netip.ParseAddr(strings.Trim(host, "[]")); perr != nil {
+			if ips, rerr := netbridge.ResolveDirectIPv4(ctx, host); rerr == nil && len(ips) > 0 {
+				epAddr = net.JoinHostPort(ips[0], port)
+			}
+		}
+	}
+	rAddr, err := net.ResolveUDPAddr("udp", epAddr)
 	if err != nil {
 		return err
 	}
@@ -500,7 +550,7 @@ func (h *Hysteria2Slot) dialAndAuth(ctx context.Context) error {
 	qCfg := &quic.Config{
 		HandshakeIdleTimeout: 5 * time.Second,
 		MaxIdleTimeout:       90 * time.Second,
-		KeepAlivePeriod:      0, // Avoid continuous 15s screen-off LTE radio wakeups
+		KeepAlivePeriod:      20 * time.Second, // Prevent 56-58s NAT/server QUIC idle drops on TV & Wi-Fi
 		EnableDatagrams:      true,
 	}
 	tr := &quic.Transport{Conn: pktConn}

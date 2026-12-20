@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"resigate/core/internal/netbridge"
 	"strconv"
 	"strings"
 	"sync"
@@ -329,16 +330,7 @@ func (t *TrojanSlot) Done() <-chan struct{}   { return t.doneCh }
 func (t *TrojanSlot) SetPowerIdle(idle bool)  { t.powerIdle.Store(idle) }
 
 func (t *TrojanSlot) dialTLS(ctx context.Context, fragment bool) (net.Conn, error) {
-	d := net.Dialer{Timeout: 6 * time.Second, KeepAlive: 20 * time.Second}
-	raw, err := d.DialContext(ctx, "tcp", t.endpoint)
-	if err != nil {
-		return nil, err
-	}
-	var wire net.Conn = raw
-	if fragment {
-		wire = &tlsFragmentConn{Conn: raw}
-	}
-	alpn := []string{"h2", "http/1.1"}
+	alpn := []string{"http/1.1"}
 	if t.cfg.TransportType == "ws" {
 		alpn = []string{"http/1.1"}
 	} else if t.cfg.TransportType == "grpc" {
@@ -346,6 +338,18 @@ func (t *TrojanSlot) dialTLS(ctx context.Context, fragment bool) (net.Conn, erro
 	}
 	if len(t.cfg.ALPN) > 0 {
 		alpn = append([]string(nil), t.cfg.ALPN...)
+	}
+	return t.dialTLSWithALPN(ctx, fragment, alpn)
+}
+
+func (t *TrojanSlot) dialTLSWithALPN(ctx context.Context, fragment bool, alpn []string) (net.Conn, error) {
+	raw, err := netbridge.DirectDialContext(ctx, 6*time.Second, 20*time.Second, "tcp", t.endpoint)
+	if err != nil {
+		return nil, err
+	}
+	var wire net.Conn = raw
+	if fragment {
+		wire = &tlsFragmentConn{Conn: raw}
 	}
 	if t.cfg.Security == "reality" {
 		rc, rerr := dialRealityHandshake(ctx, wire, t.cfg.SNI, t.cfg.Fingerprint, t.cfg.PublicKey, t.cfg.ShortID, alpn)
@@ -377,6 +381,12 @@ func (t *TrojanSlot) dialSecuredBase(ctx context.Context) (net.Conn, error) {
 	conn, err := t.dialTLS(ctx, false)
 	if err == nil {
 		return conn, nil
+	}
+	// Retry once without forced ALPN when strict Trojan TCP servers reject explicit http/1.1/h2 negotiation.
+	if ctx.Err() == nil && strings.Contains(strings.ToLower(err.Error()), "no application protocol") {
+		if c2, err2 := t.dialTLSWithALPN(ctx, false, nil); err2 == nil {
+			return c2, nil
+		}
 	}
 	// Retry once with ClientHello fragmentation if direct TLS handshake hit SNI DPI reset/EOF.
 	if ctx.Err() == nil && isLikelyDPIHandshakeReset(err) {

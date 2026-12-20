@@ -749,6 +749,8 @@ func (e *Engine) Start(cfg Config) error {
 	dnsAddrs := parseDNSAddrs(cfg.DNSServers)
 	ovpn.SetRuntimeTunnelFlags(cfg.DeadPeerDetection, cfg.InSessionRekey, cfg.SoftEtherSSLVPN, cfg.SoftEtherMultiTCP)
 	ovpn.SetSoftEtherUDPAccelEnabled(cfg.SoftEtherUDPAccel)
+	ovpn.SetLowRAMMode(cfg.LowRAMMode)
+	transport.SetLowRAMMode(cfg.LowRAMMode)
 	applyRuntimeNetworkProfile(effProf, nil)
 	ovpn.SetDesyncRuntimeFlags(cfg.DpiTlsRecordSplit, cfg.DpiCircularOrchestrator, cfg.DpiWssizeHandshake, cfg.DpiUdpBlobs, cfg.TransportMasking, cfg.StealthTCPFingerprint)
 	ovpn.SetChameleonBypassEnabled(cfg.NewTspuBypass)
@@ -1087,6 +1089,7 @@ func (e *Engine) AttachTun(tunFD, mtu int) error {
 		DNSServers: cfg.DNSServers,
 		BlockQUIC:  cfg.BlockQUIC,
 		KillSwitch: cfg.KillSwitch,
+		LowRAMMode: cfg.LowRAMMode,
 		Gateway:    gw,
 		Pool:       p,
 		Router:     rtr,
@@ -1098,6 +1101,7 @@ func (e *Engine) AttachTun(tunFD, mtu int) error {
 	if err != nil {
 		return err
 	}
+	p.SetOnTunnelDrained(bridge.RemoveDrainedTunnel)
 	bridge.SetFeatureFlags(
 		cfg.DNSStripHTTPSECH,
 		cfg.DNSHedgedRace,
@@ -1200,6 +1204,8 @@ func (e *Engine) UpdateConfig(cfg Config) error {
 	dnsAddrs := parseDNSAddrs(cfg.DNSServers)
 	ovpn.SetRuntimeTunnelFlags(cfg.DeadPeerDetection, cfg.InSessionRekey, cfg.SoftEtherSSLVPN, cfg.SoftEtherMultiTCP)
 	ovpn.SetSoftEtherUDPAccelEnabled(cfg.SoftEtherUDPAccel)
+	ovpn.SetLowRAMMode(cfg.LowRAMMode)
+	transport.SetLowRAMMode(cfg.LowRAMMode)
 	applyRuntimeNetworkProfile(effProf, tb)
 	ovpn.SetDesyncRuntimeFlags(cfg.DpiTlsRecordSplit, cfg.DpiCircularOrchestrator, cfg.DpiWssizeHandshake, cfg.DpiUdpBlobs, cfg.TransportMasking, cfg.StealthTCPFingerprint)
 	ovpn.SetChameleonBypassEnabled(cfg.NewTspuBypass)
@@ -2474,7 +2480,20 @@ func (e *Engine) SetPowerState(profile string, screenOn bool) {
 		}
 	}
 	if screenOn && e.pendingRefresh.Swap(false) && e.deviceOnline.Load() {
-		go e.TriggerScan()
+		e.mu.RLock()
+		pRef := e.pool
+		cfgRef := e.cfg
+		lastScan := e.lastScanAt
+		e.mu.RUnlock()
+		needScan := lastScan.IsZero() || time.Since(lastScan) >= 45*time.Minute
+		if !needScan && pRef != nil {
+			states, _, hc, _, _, _ := pRef.Snapshot()
+			degraded, _ := isPoolQualityDegraded(states)
+			needScan = hc < cfgRef.MaxSlots || degraded
+		}
+		if needScan {
+			go e.TriggerScan()
+		}
 	}
 	if prevScreen && !screenOn {
 		e.screenOffUnix.Store(time.Now().Unix())
@@ -2596,7 +2615,7 @@ func (e *Engine) NotifyWakeup() {
 	nowMs := time.Now().UnixMilli()
 	prevMs := e.lastWakeupMs.Load()
 	if !e.deepWakeFlag.Load() {
-		if nowMs-prevMs < 2000 || !e.lastWakeupMs.CompareAndSwap(prevMs, nowMs) {
+		if nowMs-prevMs < 5000 || !e.lastWakeupMs.CompareAndSwap(prevMs, nowMs) {
 			return
 		}
 	} else {
@@ -2777,6 +2796,14 @@ func (e *Engine) NotifyYouTubeActive(host string) {
 			e.ytHuntFailStreak.Store(0)
 			return
 		}
+		// Re-check Shadow #99 immediately in case a parallel WARP-egress probe activated an ad-free tunnel
+		// while we were checking cache (avoids launching a duplicate 35s RunYouTubeHunt).
+		if !isForce && !isProactiveRefresh && !isSlowRehunt {
+			if _, _, _, curSpd, _, curNoAds, curIsSh, curOK := p.YouTubeSlotInfo(); curOK && curIsSh && curNoAds && (curSpd == 0 || curSpd >= minSpd) {
+				e.ytHuntFailStreak.Store(0)
+				return
+			}
+		}
 
 		e.addLog("INFO", "youtube", fmt.Sprintf("Старт фоновой проверки YouTube-пула (порог >=%d кбит/с, проверка GL + adPlacements + CDN, мультипротокол)", minSpd))
 		huntWorkers := 0
@@ -2822,7 +2849,15 @@ func (e *Engine) NotifyYouTubeActive(host string) {
 			}
 		}
 		// Reject high-RTT ad-free relays (>1200ms when main pool is healthy) to prevent YT.onesie 307/IO timeouts.
+		// Measure warm tunnel RTT first so cold HTTPS watch TTFB never rejects a snappy HY2/VLESS GL=RU relay.
 		maxPing := maxHealthyAdFreeShadowPingMs(bestMain)
+		if ytNode.TargetPingMs == 0 || ytNode.TargetPingMs > maxPing {
+			rttCtx, rttCancel := context.WithTimeout(huntCtx, 2*time.Second)
+			if liveRTT, rerr := ytSlot.ProbeHealth(rttCtx, dnsAddrs); rerr == nil && liveRTT > 0 {
+				ytNode.TargetPingMs = liveRTT
+			}
+			rttCancel()
+		}
 		if ytNode.TargetPingMs > maxPing {
 			_ = ytSlot.Close()
 			streak := e.ytHuntFailStreak.Add(1)
@@ -2949,6 +2984,9 @@ func (e *Engine) tryActivateShadowCache(
 			return false
 		}
 		if excludeExitIP != "" && n.ExitIP == excludeExitIP {
+			continue
+		}
+		if p != nil && p.IsShadowInCooldown(n.ExitIP, n.Candidate.Endpoint()) {
 			continue
 		}
 		if cfg.Routing.YouTubeNoAds && !n.AdFreeYT && !allowTurboFallback {
@@ -3251,10 +3289,18 @@ func (e *Engine) NotifyNetworkChanged(networkType string) {
 		prevScanCancel()
 	}
 	if p != nil {
-		// Launch Make-Before-Break warm race on new network carrier IMMEDIATELY in parallel
-		// with probing/evicting stale sockets from the old network!
+		// True Make-Before-Break handover: start racing new-carrier warm candidates FIRST, wait up to 1.5s
+		// for at least one fresh tunnel to come online, then probe/evict ONLY pre-handover slots!
+		handoverStart := time.Now()
 		warm := e.loadWarmNodes(cfg)
 		e.launchNetProbeAsync(engCtx, cfg, networkType, warm, prevNet != networkType)
+		firstReadyCh := make(chan struct{}, 1)
+		signalFirst := func() {
+			select {
+			case firstReadyCh <- struct{}{}:
+			default:
+			}
+		}
 		if len(warm) > 0 {
 			n := 8
 			conc := 6
@@ -3265,10 +3311,23 @@ func (e *Engine) NotifyNetworkChanged(networkType string) {
 			if len(warm) < n {
 				n = len(warm)
 			}
-			p.RaceWarmCandidates(warm[:n], conc, e.warmCriticalPaths)
+			if prevNet != networkType {
+				p.RaceWarmUpgradeWithFirstReady(warm[:n], conc, signalFirst)
+			} else {
+				p.RaceWarmCandidates(warm[:n], conc, signalFirst)
+			}
 		}
 		go func() {
-			p.ProbeActiveSlots(true)
+			if len(warm) > 0 && prevNet != networkType {
+				tm := time.NewTimer(1500 * time.Millisecond)
+				select {
+				case <-firstReadyCh:
+				case <-tm.C:
+				case <-engCtx.Done():
+				}
+				tm.Stop()
+			}
+			p.ProbeActiveSlotsBefore(true, handoverStart)
 			_, _, h, _, _, _ := p.Snapshot()
 			e.warmCriticalPaths()
 			if h == 0 || prevNet != networkType {
@@ -5446,6 +5505,25 @@ func (e *Engine) handleWarpSlotDied(endpoint, kind, reason string) {
 
 	directSkipped := transport.IsWarpDirectSkipped(time.Now())
 	if (reason == "tunnel_closed" || reason == "health_evict") && directSkipped {
+		// Carrier dropped Tier-4 WARP-AWG: keep cached accounts intact and perform at most one
+		// backoff-gated Tier-4 rebind over another healthy non-WARP pool slot (zero direct 20s storm).
+		if reason == "tunnel_closed" && running && p != nil && cfg.EnableWarpFastLayer &&
+			!cfg.MultiHop && !cfg.StrictMultiHop && !cfg.StrictGoldExitOnly &&
+			e.deviceOnline.Load() && !p.InLocalNetBackoff() && !p.HasAnyWarpSlot() &&
+			len(p.OrderedNonWarpHealthySlots()) > 0 {
+			nowUnix := time.Now().Unix()
+			prevRegen := e.warpLastRegenUnix.Load()
+			streak := e.warpRegenStreak.Add(1)
+			waitSec := warpRegenBackoffSec(streak)
+			if waitSec < 20 {
+				waitSec = 20
+			}
+			if (prevRegen == 0 || nowUnix-prevRegen >= waitSec) && e.warpLastRegenUnix.CompareAndSwap(prevRegen, nowUnix) {
+				e.addLog("INFO", "warp", fmt.Sprintf("WARP слот %s (%s) оборвался с несущей — тихое перепривязывание Tier 4 через другой слот", endpoint, kind))
+				e.bootstrapWarpLayerWithOptions(engCtx, cfg, p, false)
+				return
+			}
+		}
 		e.warpLastRegenUnix.Store(time.Now().Unix())
 		e.warpRegenStreak.Add(1)
 		e.addLog("INFO", "warp", fmt.Sprintf("WARP слот %s (%s) закрыт (%s) — прямой WARP на паузе, шторм отменён", endpoint, kind, reason))
@@ -5459,7 +5537,10 @@ func (e *Engine) handleWarpSlotDied(endpoint, kind, reason string) {
 		}
 		return endpoint == "" || n.ExitIP == endpoint || n.Candidate.Endpoint() == endpoint
 	})
-	transport.DeleteWarpCachedAccounts(cfg.DataDir)
+	streakNow := e.warpRegenStreak.Add(1)
+	if reason == "auth_error" || streakNow >= 3 {
+		transport.DeleteWarpCachedAccounts(cfg.DataDir)
+	}
 
 	if !running || p == nil || !cfg.EnableWarpFastLayer || cfg.MultiHop || cfg.StrictMultiHop || cfg.StrictGoldExitOnly {
 		return
@@ -5469,8 +5550,7 @@ func (e *Engine) handleWarpSlotDied(endpoint, kind, reason string) {
 	}
 	nowUnix := time.Now().Unix()
 	prevRegen := e.warpLastRegenUnix.Load()
-	streak := e.warpRegenStreak.Add(1)
-	waitSec := warpRegenBackoffSec(streak)
+	waitSec := warpRegenBackoffSec(streakNow)
 	if prevRegen > 0 && nowUnix-prevRegen < waitSec {
 		rem := waitSec - (nowUnix - prevRegen)
 		e.addLog("INFO", "warp", fmt.Sprintf("WARP слот %s (%s) отключён (%s) — профиль удалён, повторная проверка через %d с", endpoint, kind, reason, rem))
@@ -5479,8 +5559,13 @@ func (e *Engine) handleWarpSlotDied(endpoint, kind, reason string) {
 	if !e.warpLastRegenUnix.CompareAndSwap(prevRegen, nowUnix) {
 		return
 	}
-	e.addLog("WARN", "warp", fmt.Sprintf("WARP слот %s (%s) упал (%s) — удаляем старый профиль и генерируем новый WARP", endpoint, kind, reason))
-	e.bootstrapWarpLayerWithOptions(engCtx, cfg, p, true)
+	forceFresh := reason == "auth_error" || streakNow >= 3
+	if forceFresh {
+		e.addLog("WARN", "warp", fmt.Sprintf("WARP слот %s (%s) упал (%s) — удаляем старый профиль и генерируем новый WARP", endpoint, kind, reason))
+	} else {
+		e.addLog("WARN", "warp", fmt.Sprintf("WARP слот %s (%s) упал (%s) — переподключаем WARP с сохранённым профилем", endpoint, kind, reason))
+	}
+	e.bootstrapWarpLayerWithOptions(engCtx, cfg, p, forceFresh)
 }
 
 func (e *Engine) bootstrapWarpLayer(ctx context.Context, cfg Config, p *pool.Pool) {
@@ -5492,7 +5577,7 @@ func (e *Engine) bootstrapWarpLayerWithOptions(ctx context.Context, cfg Config, 
 		return
 	}
 	directSkipped := transport.IsWarpDirectSkipped(time.Now())
-	if !forceFresh && directSkipped {
+	if !forceFresh && directSkipped && (p.WarpSlotCount() > 0 || len(p.OrderedNonWarpHealthySlots()) == 0) {
 		e.addLog("INFO", "warp", "Проверка WARP: SKIP — активна пауза 60 мин после блокировки прямого Cloudflare")
 		return
 	}
@@ -5501,9 +5586,6 @@ func (e *Engine) bootstrapWarpLayerWithOptions(ctx context.Context, cfg Config, 
 	}
 	defer e.warpBootstrapping.Store(false)
 	maxWarpSlots := 1
-	if !cfg.LowRAMMode && cfg.MaxSlots >= 6 {
-		maxWarpSlots = 2
-	}
 	if p.WarpSlotCount() >= maxWarpSlots {
 		return
 	}
@@ -5637,6 +5719,9 @@ func (e *Engine) bootstrapWarpLayerWithOptions(ctx context.Context, cfg Config, 
 
 	var warpDialFn func(context.Context, string, string) (net.Conn, error)
 	if probe.Mode == transport.WarpPathSkip {
+		if !directSkipped && !awgAttached {
+			transport.SetWarpSkipCooldown(time.Now())
+		}
 		// Tier 4 fallback: when ISP blocks ALL direct Cloudflare WARP IP ranges (AWG + direct H3/H2),
 		// establish a native WireGuard WARP-AWG tunnel over UDP through an active non-WARP pool slot!
 		// (Cloudflare's consumer MASQUE endpoint 162.159.198.1:443 requires HTTP/3 QUIC and rejects H2 CONNECT-IP
@@ -6250,6 +6335,155 @@ func (e *Engine) tryFallbackWarpYouTubeHunt(
 	if len(probedSummaries) > 0 {
 		e.addLog("INFO", "youtube", fmt.Sprintf("WARP-AWG YouTube: проверено %d несущих (%s)", len(probedSummaries), strings.Join(probedSummaries, ", ")))
 	}
+	// If no EU carrier existed in the active pool (e.g., TV pool has only JP/KR/US/CA),
+	// briefly dial up to 2 EU OpenVPN candidates from probedNodes as temporary WARP-AWG carriers.
+	hasEUInPool := false
+	for _, cIdx := range carriers {
+		for _, st := range states {
+			if st.Index == cIdx && isEUCarrierCC(st.CountryCode) {
+				hasEUInPool = true
+				break
+			}
+		}
+	}
+	if !hasEUInPool && ctx.Err() == nil {
+		if euAdopted := e.tryTempEUCarrierWarpYouTube(ctx, p, gw, acc, effProf, dnsAddrs, hardFloor, maxPing); euAdopted {
+			return true
+		}
+	}
+	return false
+}
+
+type carrierBoundSlot struct {
+	transport.TransportSlot
+	carrier   transport.TransportSlot
+	closeOnce sync.Once
+}
+
+func (c *carrierBoundSlot) Close() error {
+	var err error
+	c.closeOnce.Do(func() {
+		if !transport.IsNil(c.TransportSlot) {
+			err = c.TransportSlot.Close()
+		}
+		if !transport.IsNil(c.carrier) {
+			_ = c.carrier.Close()
+		}
+	})
+	return err
+}
+
+func isEUCarrierCC(cc string) bool {
+	switch strings.ToUpper(strings.TrimSpace(cc)) {
+	case "FI", "SE", "NL", "DE", "PL", "HR", "LV", "LT", "EE", "NO", "FR", "GB", "CH", "CZ", "AT", "RO", "BG":
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *Engine) tryTempEUCarrierWarpYouTube(
+	ctx context.Context,
+	p *pool.Pool,
+	gw *gateway.Gateway,
+	acc *transport.WarpWGAccount,
+	effProf string,
+	dnsAddrs []netip.Addr,
+	hardFloor, maxPing int,
+) bool {
+	e.mu.RLock()
+	nodes := append([]scanner.ProbedNode(nil), e.probedNodes...)
+	bl := e.blacklist
+	curDPI := e.dpiStrategy
+	e.mu.RUnlock()
+
+	var euCands []scanner.ProbedNode
+	seenCC := make(map[string]bool, 4)
+	for _, n := range nodes {
+		if !isEUCarrierCC(n.ExitCountryCC) || n.Candidate.ProxyURI != "" || len(n.Candidate.OVPNRaw) == 0 {
+			continue
+		}
+		if bl != nil && bl.Contains(n.ExitIP) {
+			continue
+		}
+		cc := strings.ToUpper(strings.TrimSpace(n.ExitCountryCC))
+		if seenCC[cc] {
+			continue
+		}
+		seenCC[cc] = true
+		euCands = append(euCands, n)
+		if len(euCands) >= 2 {
+			break
+		}
+	}
+	if len(euCands) == 0 {
+		return false
+	}
+	ka := 3500 * time.Millisecond
+	if effProf == "cellular" {
+		ka = 4500 * time.Millisecond
+	}
+	var summaries []string
+	for _, nc := range euCands {
+		if ctx.Err() != nil {
+			return false
+		}
+		dCtx, dCancel := context.WithTimeout(ctx, 5*time.Second)
+		dpi := nc.DPIStrategy
+		if dpi == "" {
+			dpi = curDPI
+		}
+		ovTun, err := ovpn.Start(dCtx, ovpn.DialOptions{
+			OVPNRaw:           nc.Candidate.OVPNRaw,
+			DNSServers:        dnsAddrs,
+			DialTimeout:       4500 * time.Millisecond,
+			KeepaliveInterval: ka,
+			SkipCertVerify:    true,
+			DPIStrategy:       dpi,
+		})
+		dCancel()
+		if err != nil || ovTun == nil {
+			summaries = append(summaries, fmt.Sprintf("tmp(%s)=ovpn_err", nc.ExitCountryCC))
+			continue
+		}
+		wCtx, wCancel := context.WithTimeout(ctx, 9*time.Second)
+		wgSlot, wProbe := transport.ProbeWarpAWGViaDialer(wCtx, acc, dnsAddrs, ovTun.DialContext)
+		wCancel()
+		if wgSlot == nil || wProbe.Mode != transport.WarpPathAWG {
+			_ = ovTun.Close()
+			summaries = append(summaries, fmt.Sprintf("tmp(%s)=dial_err", nc.ExitCountryCC))
+			continue
+		}
+		vCtx, vCancel := context.WithTimeout(ctx, 16*time.Second)
+		ytLat, kbps, af, gl, ytDiag, ok := scanner.VerifyTransportSlotYouTubeNoAdsDiag(vCtx, wgSlot, "CF")
+		vCancel()
+		effLat := ytLat
+		adFreeGL := ok && af && gl != "" && split.IsNoAdsYouTubeCountry(gl)
+		if adFreeGL && kbps >= hardFloor && (effLat == 0 || effLat > maxPing) {
+			rttCtx, rttCancel := context.WithTimeout(ctx, 2200*time.Millisecond)
+			if liveRTT, rerr := wgSlot.ProbeHealth(rttCtx, dnsAddrs); rerr == nil && liveRTT > 0 {
+				effLat = liveRTT
+			}
+			rttCancel()
+		}
+		if adFreeGL && kbps >= hardFloor && effLat <= maxPing {
+			bound := &carrierBoundSlot{TransportSlot: wgSlot, carrier: ovTun}
+			if e.adoptWarpYouTubeShadow(p, gw, bound, wProbe, effLat, kbps, gl, fmt.Sprintf("WARP-AWG через врем. EU (%s), GL=%s без рекламы (%d мс, %s)", nc.ExitCountryCC, gl, effLat, ytDiag)) {
+				return true
+			}
+			_ = bound.Close()
+			continue
+		}
+		if gl == "" {
+			gl = "?"
+		}
+		summaries = append(summaries, fmt.Sprintf("tmp(%s)→GL=%s(ok=%v,af=%v,%dkbps,%dms)", nc.ExitCountryCC, gl, ok, af, kbps, effLat))
+		_ = wgSlot.Close()
+		_ = ovTun.Close()
+	}
+	if len(summaries) > 0 {
+		e.addLog("INFO", "youtube", fmt.Sprintf("WARP-AWG врем. EU: %s", strings.Join(summaries, ", ")))
+	}
 	return false
 }
 
@@ -6341,9 +6575,9 @@ func selectDiverseEUCarrierSlots(p *pool.Pool, limit int) []int {
 		if cc == "RU" || usedCC[cc] {
 			continue
 		}
+		usedCC[cc] = true
 		if euSet[cc] {
 			euPick = append(euPick, idx)
-			usedCC[cc] = true
 		} else {
 			otherPick = append(otherPick, idx)
 		}

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"resigate/core/internal/netbridge"
 	"strings"
 	"sync"
 	"time"
@@ -580,6 +581,9 @@ func fetchSignedIndexHTTP(
 		reqTimeout = 5500 * time.Millisecond
 	}
 	tr := &http.Transport{
+		DialContext: func(dCtx context.Context, network, address string) (net.Conn, error) {
+			return netbridge.DirectDialContext(dCtx, 4*time.Second, 20*time.Second, network, address)
+		},
 		DisableKeepAlives:     true,
 		TLSHandshakeTimeout:   3 * time.Second,
 		ResponseHeaderTimeout: reqTimeout,

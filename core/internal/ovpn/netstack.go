@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/netip"
@@ -32,14 +33,22 @@ const ovpnNICID = tcpip.NICID(1)
 
 const (
 	ovpnDNSFreshTTL       = 60 * time.Second
-	ovpnDNSStaleGrace     = 10 * time.Minute
+	ovpnDNSStaleGrace     = 20 * time.Minute
 	ovpnDNSHedgeDelay     = 160 * time.Millisecond
 	ovpnDNSHedgeDelayCell = 260 * time.Millisecond
 	ovpnDNSMaxCacheSize   = 256
 	ovpnDNSMaxInflight    = 24
 )
 
-var flagOVPNDNSCellular atomic.Bool
+var (
+	flagOVPNDNSCellular atomic.Bool
+	flagOVPNLowRAM      atomic.Bool
+)
+
+// SetLowRAMMode caps per-tunnel gVisor TCP buffers and channel depth on <=2 GB Android TVs.
+func SetLowRAMMode(enabled bool) {
+	flagOVPNLowRAM.Store(enabled)
+}
 
 // SetDNSNetworkProfile relaxes staggered DNS hedge delay slightly on cellular LTE (260ms vs 160ms)
 // so normal mobile RTT does not double DNS packets while slow resolvers are still hedged quickly.
@@ -90,14 +99,22 @@ func newOVPNNetStack(localIP netip.Addr, dnsServers []netip.Addr, mtu int) (*ovp
 	_ = stk.SetTransportProtocolOption(tcp.ProtocolNumber, &modRcv)
 	noDelay := tcpip.TCPDelayEnabled(false)
 	_ = stk.SetTransportProtocolOption(tcp.ProtocolNumber, &noDelay)
-	sndRange := tcpip.TCPSendBufferSizeRangeOption{Min: 4096, Default: 256 * 1024, Max: 2 * 1024 * 1024}
+	sndDefault, sndMax := 256*1024, 1024*1024
+	rcvDefault, rcvMax := 256*1024, 1024*1024
+	chanSize := 1024
+	if flagOVPNLowRAM.Load() {
+		sndDefault, sndMax = 96*1024, 384*1024
+		rcvDefault, rcvMax = 96*1024, 384*1024
+		chanSize = 512
+	}
+	sndRange := tcpip.TCPSendBufferSizeRangeOption{Min: 4096, Default: sndDefault, Max: sndMax}
 	_ = stk.SetTransportProtocolOption(tcp.ProtocolNumber, &sndRange)
-	rcvRange := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4096, Default: 256 * 1024, Max: 2 * 1024 * 1024}
+	rcvRange := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4096, Default: rcvDefault, Max: rcvMax}
 	_ = stk.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvRange)
 	rackOpt := tcpip.TCPRACKLossDetection
 	_ = stk.SetTransportProtocolOption(tcp.ProtocolNumber, &rackOpt)
 
-	ep := channel.New(2048, uint32(mtu), "")
+	ep := channel.New(chanSize, uint32(mtu), "")
 	if err := stk.CreateNIC(ovpnNICID, ep); err != nil {
 		ep.Close()
 		stk.Close()
@@ -511,8 +528,104 @@ func (n *ovpnNetStack) lookupHostUncached(ctx context.Context, cacheKey, host st
 		}
 		lastErr = err
 	}
+	// Fallback to RFC 1035 DNS-over-TCP inside the same tunnel when UDP/53 times out or is dropped.
+	if ctx.Err() == nil {
+		tcpTry := allV4ServersForTCP(n.dnsServers)
+		for _, dnsAddr := range tcpTry {
+			tCtx, tCancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+			ips, terr := n.queryOneTCP(tCtx, dnsAddr, msg.Header.ID, query)
+			tCancel()
+			if terr == nil && len(ips) > 0 {
+				return saveAndReturn(ips)
+			}
+			if terr != nil {
+				lastErr = terr
+			}
+		}
+	}
 	if lastErr == nil {
 		lastErr = errors.New("dns lookup failed")
 	}
 	return nil, lastErr
+}
+
+func allV4ServersForTCP(servers []netip.Addr) []netip.Addr {
+	out := make([]netip.Addr, 0, 2)
+	for _, s := range servers {
+		if s.Is4() {
+			out = append(out, s)
+			if len(out) >= 2 {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func (n *ovpnNetStack) queryOneTCP(qctx context.Context, dnsAddr netip.Addr, txID uint16, query []byte) ([]string, error) {
+	raddr := tcpip.FullAddress{
+		NIC:  ovpnNICID,
+		Addr: tcpip.AddrFromSlice(dnsAddr.AsSlice()),
+		Port: 53,
+	}
+	laddr := tcpip.FullAddress{
+		NIC:  ovpnNICID,
+		Addr: tcpip.AddrFromSlice(n.localIP.AsSlice()),
+	}
+	tc, err := gonet.DialTCPWithBind(qctx, n.stk, laddr, raddr, ipv4.ProtocolNumber)
+	if err != nil {
+		return nil, err
+	}
+	defer tc.Close()
+	dl := time.Now().Add(1800 * time.Millisecond)
+	if ctxDL, ok := qctx.Deadline(); ok && ctxDL.Before(dl) {
+		dl = ctxDL
+	}
+	_ = tc.SetDeadline(dl)
+	frame := make([]byte, 2+len(query))
+	binary.BigEndian.PutUint16(frame[:2], uint16(len(query)))
+	copy(frame[2:], query)
+	if _, err := tc.Write(frame); err != nil {
+		return nil, err
+	}
+	var lenBuf [2]byte
+	if _, err := io.ReadFull(tc, lenBuf[:]); err != nil {
+		return nil, err
+	}
+	respLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if respLen < 12 || respLen > 4096 {
+		return nil, errors.New("short tcp dns reply")
+	}
+	resp := make([]byte, respLen)
+	if _, err := io.ReadFull(tc, resp); err != nil {
+		return nil, err
+	}
+	if binary.BigEndian.Uint16(resp[:2]) != txID {
+		return nil, errors.New("dns txid mismatch")
+	}
+	var p dnsmessage.Parser
+	hdr, err := p.Start(resp)
+	if err != nil {
+		return nil, err
+	}
+	if hdr.RCode != dnsmessage.RCodeSuccess {
+		return nil, fmt.Errorf("dns rcode %v", hdr.RCode)
+	}
+	_ = p.SkipAllQuestions()
+	answers, err := p.AllAnswers()
+	if err != nil {
+		return nil, err
+	}
+	var ips []string
+	for _, a := range answers {
+		if a.Header.Type == dnsmessage.TypeA {
+			if body, ok := a.Body.(*dnsmessage.AResource); ok {
+				ips = append(ips, netip.AddrFrom4(body.A).String())
+			}
+		}
+	}
+	if len(ips) == 0 {
+		return nil, errors.New("no A records")
+	}
+	return ips, nil
 }

@@ -1168,7 +1168,7 @@ func (g *Gateway) pipeBidirectionalAdaptive(
 				if deltaTx > 0 && deltaRx == 0 {
 					blackholeWindows++
 					if blackholeWindows >= 3 {
-						go g.pool.RecordSlotStall(usedSlot, "gateway_blackhole")
+						go g.pool.RecordSlotStallForHost(usedSlot, "gateway_blackhole", host)
 						now := time.Now()
 						_ = upstream.SetDeadline(now)
 						_ = client.SetDeadline(now)
@@ -1178,16 +1178,16 @@ func (g *Gateway) pipeBidirectionalAdaptive(
 					blackholeWindows = 0
 				}
 
-				// 3. Active video stall watchdog: if sustained video throughput collapses (<350 kbps
-				// or 0 RX while transmitting across three 2s windows), mark slot congested and record stall.
+				// 3. Active video stall watchdog: if sustained video throughput collapses (<250 kbps
+				// or 0 RX while transmitting across four 2s windows = 8s), mark slot congested and record stall.
 				if promotedVideo.Load() && totalRx >= 256*1024 {
 					windowKbps := (deltaRx * 8) / 2000
-					if (deltaRx > 0 && windowKbps < 350) || (deltaRx == 0 && deltaTx > 0) {
+					if (deltaRx > 0 && windowKbps < 250) || (deltaRx == 0 && deltaTx > 0) {
 						lowVideoWindows++
-						if lowVideoWindows >= 3 {
+						if lowVideoWindows >= 4 {
 							lowVideoWindows = 0
-							g.pool.RecordSlotCongestion(usedSlot, 25*time.Second)
-							go g.pool.RecordSlotStall(usedSlot, "video_collapse")
+							g.pool.RecordSlotCongestion(usedSlot, 8*time.Second)
+							go g.pool.RecordSlotStallForHost(usedSlot, "video_collapse", host)
 						}
 					} else if deltaRx > 0 {
 						lowVideoWindows = 0

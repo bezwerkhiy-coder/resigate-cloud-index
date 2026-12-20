@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"resigate/core/internal/netbridge"
 	"strings"
 	"sync"
 	"time"
@@ -308,7 +309,15 @@ func IsTsukubaRelay(ip, operator string) bool {
 // and falls back to the local cache if all online mirrors are blocked on the current network.
 func Fetch(ctx context.Context, client *http.Client, opts FilterOptions, bl *Blacklist) ([]Candidate, string, error) {
 	if client == nil {
-		client = &http.Client{Timeout: 8 * time.Second}
+		tr := &http.Transport{
+			DialContext: func(dCtx context.Context, network, address string) (net.Conn, error) {
+				return netbridge.DirectDialContext(dCtx, 4*time.Second, 20*time.Second, network, address)
+			},
+			DisableKeepAlives:     true,
+			TLSHandshakeTimeout:   3 * time.Second,
+			ResponseHeaderTimeout: 6 * time.Second,
+		}
+		client = &http.Client{Timeout: 8 * time.Second, Transport: tr}
 	}
 	type feedSpec struct {
 		url  string

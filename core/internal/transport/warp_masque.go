@@ -32,6 +32,8 @@ import (
 	"golang.org/x/crypto/curve25519"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
+
+	"resigate/core/internal/netbridge"
 )
 
 // Clean Cloudflare WireGuard/AWG endpoints across 162.159.192-195.*, 188.114.*, and 8.6.112.*
@@ -814,6 +816,9 @@ func RegisterWarpDevice(ctx context.Context, dialFn func(context.Context, string
 
 func makeCFHTTPClient(dialFn func(context.Context, string, string) (net.Conn, error)) *http.Client {
 	tr := &http.Transport{
+		DialContext: func(dCtx context.Context, network, address string) (net.Conn, error) {
+			return netbridge.DirectDialContext(dCtx, 5*time.Second, 20*time.Second, network, address)
+		},
 		TLSHandshakeTimeout: 6 * time.Second,
 		DisableKeepAlives:   true,
 	}

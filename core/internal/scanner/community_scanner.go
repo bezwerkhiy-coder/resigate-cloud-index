@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"resigate/core/internal/catalog"
+	"resigate/core/internal/netbridge"
 	"resigate/core/internal/split"
 	"resigate/core/internal/transport"
 )
@@ -862,8 +863,7 @@ func verifyProxyCandidateWithMode(
 	tcpPingMs := 0
 	if cand.Protocol != "hysteria2" {
 		t0 := time.Now()
-		d := net.Dialer{Timeout: 1200 * time.Millisecond}
-		raw, err := d.DialContext(ctx, "tcp", net.JoinHostPort(cand.Host, fmt.Sprintf("%d", cand.Port)))
+		raw, err := netbridge.DirectDialContext(ctx, 1200*time.Millisecond, 0, "tcp", net.JoinHostPort(cand.Host, fmt.Sprintf("%d", cand.Port)))
 		if err != nil {
 			return nil, nil, false, fmt.Errorf("%w: %v", errStageDial, err)
 		}
