@@ -186,6 +186,38 @@ func TestQualityCompositeScorePrefersFastLowPingNodes(t *testing.T) {
 		t.Fatalf("expected LOGIN_REQUIRED + GL=DE to be rejected, got ok=%v af=%v gl=%q", ok, af, gl)
 	}
 
+	// w1 GL=RU (playable, 0 ads) + w2 HTTP 504 -> falls back to lightweight TVHTML5 JSON and accepts adFree=true.
+	srvW2Fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "hqdefault.jpg"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(jpgBytes)
+		case strings.Contains(r.URL.Path, "videoplayback"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(cdnBytes)
+		case strings.Contains(r.URL.Path, "youtubei"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"playabilityStatus":{"status":"OK"}}`))
+		case strings.Contains(r.URL.RawQuery, "v=kJQP7kiw5Fk"):
+			w.WriteHeader(http.StatusGatewayTimeout)
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(ruGLHTML))
+		}
+	}))
+	defer srvW2Fallback.Close()
+	clW2 := &http.Client{
+		Timeout: 3 * time.Second,
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			u, _ := http.NewRequestWithContext(req.Context(), req.Method, srvW2Fallback.URL+req.URL.RequestURI(), req.Body)
+			return srvW2Fallback.Client().Do(u)
+		}),
+	}
+	_, _, afW2, glW2, diagW2, okW2 := verifyFullYouTubeTunnelWithGLDiag(context.Background(), clW2, "CF")
+	if !okW2 || !afW2 || glW2 != "RU" || !strings.Contains(diagW2, "tv2_fallback_ok") {
+		t.Fatalf("expected w2 fallback to TVHTML5 to pass GL=RU, got ok=%v af=%v gl=%q diag=%q", okW2, afW2, glW2, diagW2)
+	}
+
 	// Reject AL exit when Google GL returns newly removed BY or MD!
 	for _, removedGL := range []string{"DE", "BY", "MD"} {
 		badHTML := strings.Repeat(" ", 25000) + `<html><script>var ytCfg={"INNERTUBE_CONTEXT_GL":"` + removedGL + `"};var ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},"streamingData":{"formats":[{"url":"https://rr1.googlevideo.com/videoplayback?a=1"}]}};</script></html>`

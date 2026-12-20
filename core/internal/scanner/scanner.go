@@ -1918,34 +1918,48 @@ func verifyFullYouTubeTunnel(ctx context.Context, client *http.Client, exitCC st
 // VerifyTransportSlotYouTubeNoAds runs the full 3-stage YouTube verification (watch x2 + googleGL +
 // ytimg + >64KB googlevideo.com burst) over any live TransportSlot (OpenVPN, VLESS, Hysteria2, Trojan, WARP).
 func VerifyTransportSlotYouTubeNoAds(ctx context.Context, slot transport.TransportSlot, exitCC string) (latencyMs int, speedKbps int, adFree bool, googleGL string, ok bool) {
+	lat, kbps, af, gl, _, fullOK := VerifyTransportSlotYouTubeNoAdsDiag(ctx, slot, exitCC)
+	return lat, kbps, af, gl, fullOK
+}
+
+// VerifyTransportSlotYouTubeNoAdsDiag matches VerifyTransportSlotYouTubeNoAds and also returns a concise
+// diagnostic reason explaining why adFreeVerified was accepted or rejected.
+func VerifyTransportSlotYouTubeNoAdsDiag(ctx context.Context, slot transport.TransportSlot, exitCC string) (latencyMs int, speedKbps int, adFree bool, googleGL string, diag string, ok bool) {
 	if transport.IsNil(slot) || !slot.Alive() {
-		return 0, 0, false, "", false
+		return 0, 0, false, "", "slot_closed", false
 	}
 	tr := &http.Transport{
 		DialContext:           slot.DialContext,
 		TLSClientConfig:       &tls.Config{InsecureSkipVerify: false, MinVersion: tls.VersionTLS12},
 		DisableKeepAlives:     false,
 		MaxIdleConnsPerHost:   2,
-		TLSHandshakeTimeout:   4000 * time.Millisecond,
-		ResponseHeaderTimeout: 5000 * time.Millisecond,
+		TLSHandshakeTimeout:   4500 * time.Millisecond,
+		ResponseHeaderTimeout: 6500 * time.Millisecond,
 	}
 	defer tr.CloseIdleConnections()
 	hc := &http.Client{
-		Timeout:   6500 * time.Millisecond,
+		Timeout:   9 * time.Second,
 		Transport: tr,
 	}
-	return verifyFullYouTubeTunnelWithGL(ctx, hc, exitCC)
+	return verifyFullYouTubeTunnelWithGLDiag(ctx, hc, exitCC)
 }
 
-// verifyFullYouTubeTunnelWithGL executes a real end-to-end check inside a candidate tunnel to prove
+// verifyFullYouTubeTunnelWithGL wraps verifyFullYouTubeTunnelWithGLDiag without diag string.
+func verifyFullYouTubeTunnelWithGL(ctx context.Context, client *http.Client, exitCC string) (latencyMs int, speedKbps int, adFreeVerified bool, googleGL string, ok bool) {
+	lat, kbps, af, gl, _, fullOK := verifyFullYouTubeTunnelWithGLDiag(ctx, client, exitCC)
+	return lat, kbps, af, gl, fullOK
+}
+
+// verifyFullYouTubeTunnelWithGLDiag executes a real end-to-end check inside a candidate tunnel to prove
 // YouTube frontend + InnerTube / watch playback works AND strictly checks whether Google's own
 // INNERTUBE_CONTEXT_GL & adPlacements/playerAds/adSlots report zero ads while confirming >64KB CDN download.
-func verifyFullYouTubeTunnelWithGL(ctx context.Context, client *http.Client, exitCC string) (latencyMs int, speedKbps int, adFreeVerified bool, googleGL string, ok bool) {
+func verifyFullYouTubeTunnelWithGLDiag(ctx context.Context, client *http.Client, exitCC string) (latencyMs int, speedKbps int, adFreeVerified bool, googleGL string, diag string, ok bool) {
 	tWatch0 := time.Now()
 	watchHTML, err := fetchYouTubeWatchHTML(ctx, client, "dQw4w9WgXcQ")
 	var visitorData, cdnURL string
 	playable := false
 	geoAllowed := false
+	diag = "init"
 
 	if err == nil && len(watchHTML) >= 24576 {
 		latencyMs = maxInt(int(time.Since(tWatch0).Milliseconds()), 1)
@@ -1953,25 +1967,76 @@ func verifyFullYouTubeTunnelWithGL(ctx context.Context, client *http.Client, exi
 		playable, adFreeFirst, visitorData, googleGL, cdnURL = ParseYouTubeWatchAds(watchHTML)
 		googleGL = strings.ToUpper(strings.TrimSpace(googleGL))
 		geoAllowed = isYouTubeGeoAdFree(exitCC, googleGL)
-		if geoAllowed && playable && adFreeFirst {
-			// Double-check across a second heavily monetized video over Keep-Alive to exclude random A/B non-ad loads.
+		if !geoAllowed {
+			diag = fmt.Sprintf("geo_monetized(cc=%s,gl=%s)", exitCC, googleGL)
+		} else if playable && adFreeFirst {
+			// Double-check across a second heavily monetized video over Keep-Alive (fallback to compact
+			// TVHTML5 JSON if the 1.5 MB HTML fetch times out on high-RTT double-tunnel paths like WARP-over-OVPN).
 			if w2, err2 := fetchYouTubeWatchHTML(ctx, client, "kJQP7kiw5Fk"); err2 == nil {
-				if p2, af2, _, gl2, _ := ParseYouTubeWatchAds(w2); p2 && af2 && isYouTubeGeoAdFree(exitCC, gl2) {
+				p2, af2, _, gl2, _ := ParseYouTubeWatchAds(w2)
+				gl2 = strings.ToUpper(strings.TrimSpace(gl2))
+				if p2 && af2 && isYouTubeGeoAdFree(exitCC, gl2) {
 					adFreeVerified = true
-					if googleGL == "" && strings.TrimSpace(gl2) != "" {
-						googleGL = strings.ToUpper(strings.TrimSpace(gl2))
+					if googleGL == "" && gl2 != "" {
+						googleGL = gl2
 					}
+					diag = "w1+w2_ok"
+				} else if !isYouTubeGeoAdFree(exitCC, gl2) {
+					diag = fmt.Sprintf("w2_geo(gl2=%s)", gl2)
+				} else if !p2 {
+					tvAds2, tvOK2 := checkTVHTML5PlayerAds(ctx, client, "kJQP7kiw5Fk", visitorData)
+					if tvOK2 && !tvAds2 {
+						adFreeVerified = true
+						diag = "w1_ok+tv2_ok"
+					} else if tvOK2 && tvAds2 {
+						diag = "w2_np+tv2_ads"
+					} else if googleGL != "" && split.IsNoAdsYouTubeCountry(googleGL) {
+						_, w2HasAds := HasYouTubePlayerAds(ExtractYTInitialPlayerResponse(w2))
+						if !w2HasAds {
+							adFreeVerified = true
+							diag = "w1_ok+w2_np_gl_ok"
+						} else {
+							diag = "w2_np_ads"
+						}
+					} else {
+						diag = "w2_np_no_tv"
+					}
+				} else {
+					diag = "w2_has_ads"
+				}
+			} else {
+				// Second 1.5 MB watch page failed transiently -> verify lightweight TVHTML5 JSON before giving up.
+				tvAds2, tvOK2 := checkTVHTML5PlayerAds(ctx, client, "kJQP7kiw5Fk", visitorData)
+				if tvOK2 && !tvAds2 {
+					adFreeVerified = true
+					diag = "w1_ok+tv2_fallback_ok"
+				} else if tvOK2 && tvAds2 {
+					diag = "w1_ok+tv2_ads"
+				} else if googleGL != "" && split.IsNoAdsYouTubeCountry(googleGL) {
+					adFreeVerified = true
+					diag = "w1_ok+gl_ok_w2_err"
+				} else {
+					diag = "w2_err:" + shortErrTag(err2)
 				}
 			}
+		} else if playable && !adFreeFirst {
+			diag = "w1_has_ads"
+		} else {
+			diag = "w1_not_playable"
 		}
 	} else {
 		geoAllowed = split.IsNoAdsYouTubeCountry(exitCC)
+		if err != nil {
+			diag = "w1_err:" + shortErrTag(err)
+		} else {
+			diag = fmt.Sprintf("w1_short(%dB)", len(watchHTML))
+		}
 	}
 
 	if latencyMs == 0 {
 		ytMs, gerr := measureTargetLatency(ctx, client, "https://www.youtube.com/generate_204")
 		if gerr != nil {
-			return 0, 0, false, googleGL, false
+			return 0, 0, false, googleGL, diag + "+204_err", false
 		}
 		latencyMs = ytMs
 	}
@@ -1979,16 +2044,16 @@ func verifyFullYouTubeTunnelWithGL(ctx context.Context, client *http.Client, exi
 	// Verify thumbnail CDN (i.ytimg.com) works cleanly too.
 	thumbReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg", nil)
 	if err != nil {
-		return 0, 0, false, googleGL, false
+		return 0, 0, false, googleGL, diag + "+thumb_req", false
 	}
 	thumbResp, err := client.Do(thumbReq)
 	if err != nil {
-		return 0, 0, false, googleGL, false
+		return 0, 0, false, googleGL, diag + "+thumb_err", false
 	}
 	thumbBytes, thumbErr := io.Copy(io.Discard, io.LimitReader(thumbResp.Body, 128*1024))
 	thumbResp.Body.Close()
 	if thumbErr != nil || thumbResp.StatusCode >= 400 || thumbBytes < 4096 {
-		return 0, 0, false, googleGL, false
+		return 0, 0, false, googleGL, diag + "+thumb_bad", false
 	}
 
 	// If watch page hit a consent/bot gate (!playable) with zero adPlacements, check TVHTML5 explicitly ONLY
@@ -1999,11 +2064,16 @@ func verifyFullYouTubeTunnelWithGL(ctx context.Context, client *http.Client, exi
 			if !tvAds {
 				if tvAds2, tvOK2 := checkTVHTML5PlayerAds(ctx, client, "kJQP7kiw5Fk", visitorData); tvOK2 && !tvAds2 {
 					adFreeVerified = true
+					diag = "tv1+tv2_ok"
 				} else if !tvOK2 {
 					adFreeVerified = true
+					diag = "tv1_ok_tv2_err"
+				} else {
+					diag = "tv1_ok_tv2_ads"
 				}
 			} else {
 				adFreeVerified = false
+				diag = "tv1_has_ads"
 			}
 		} else if googleGL != "" && split.IsNoAdsYouTubeCountry(googleGL) && len(watchHTML) >= 24576 {
 			// Anonymous VPS IP hit LOGIN_REQUIRED bot gate on InnerTube too; accept only if Google's own /watch
@@ -2011,7 +2081,12 @@ func verifyFullYouTubeTunnelWithGL(ctx context.Context, client *http.Client, exi
 			_, watchHasAds := HasYouTubePlayerAds(ExtractYTInitialPlayerResponse(watchHTML))
 			if !watchHasAds {
 				adFreeVerified = true
+				diag = "w1_np_gl_no_ads"
+			} else {
+				diag = "w1_np_has_ads"
 			}
+		} else {
+			diag = "w1_np_tv_err"
 		}
 	}
 	if !geoAllowed {
@@ -2039,7 +2114,7 @@ func verifyFullYouTubeTunnelWithGL(ctx context.Context, client *http.Client, exi
 				gResp.Body.Close()
 				cancel()
 				if kbps > 0 {
-					return latencyMs, kbps, adFreeVerified, googleGL, true
+					return latencyMs, kbps, adFreeVerified, googleGL, diag, true
 				}
 			}
 		}
@@ -2050,7 +2125,27 @@ func verifyFullYouTubeTunnelWithGL(ctx context.Context, client *http.Client, exi
 	if kbps <= 0 {
 		kbps = MeasureBurstThroughputKbps(ctx, client, 131072, 2200*time.Millisecond)
 	}
-	return latencyMs, kbps, adFreeVerified, googleGL, kbps > 0
+	return latencyMs, kbps, adFreeVerified, googleGL, diag, kbps > 0
+}
+
+func shortErrTag(err error) string {
+	if err == nil {
+		return ""
+	}
+	low := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(low, "deadline") || strings.Contains(low, "timeout"):
+		return "timeout"
+	case strings.Contains(low, "eof"):
+		return "eof"
+	case strings.Contains(low, "reset"):
+		return "rst"
+	default:
+		if len(low) > 20 {
+			return low[:20]
+		}
+		return low
+	}
 }
 
 // VerifyWatchNoAdsQuick checks on a cached tunnel that YouTube is reachable and currently returns

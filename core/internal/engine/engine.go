@@ -550,6 +550,7 @@ type Engine struct {
 	indexCommunityURIs   []catalog.ProxyCandidate
 	indexShadowYTOvpn    []catalog.Candidate
 	indexShadowYTProxies []catalog.ProxyCandidate
+	indexFromCache       atomic.Bool
 	shadowFeedProxyURIs  []catalog.ProxyCandidate
 	shadowFeedFetchedUnix atomic.Int64
 	shadowFeedFetching   atomic.Bool
@@ -950,7 +951,7 @@ func (e *Engine) Start(cfg Config) error {
 	//     - T+14s: YouTube ideal-country shadow + silent community scan (after fast boost completes)
 	e.launchNetProbeAsync(ctx, cfg, startNetType, cachedNodes, true)
 	go func() {
-		idxNodes := e.loadSignedIndexNodesWithCtx(ctx, cfg, nil, 2500*time.Millisecond)
+		idxNodes := e.loadSignedIndexNodesWithCtx(ctx, cfg, nil, 4500*time.Millisecond)
 		if ctx.Err() != nil || e.stopRequested.Load() {
 			return
 		}
@@ -2119,6 +2120,7 @@ func (e *Engine) loadSignedIndexNodesWithCtx(
 	}
 	commFromIdx := extractIndexCommunityCandidates(idx, cfg.Filter.ExcludedCountries)
 	shadowOVPNFromIdx, shadowProxiesFromIdx := extractIndexShadowYouTubeCandidates(idx, bl)
+	e.indexFromCache.Store(strings.HasPrefix(src, "cached_index"))
 	e.mu.Lock()
 	if len(commFromIdx) > 0 {
 		e.indexCommunityURIs = commFromIdx
@@ -2982,11 +2984,13 @@ func (e *Engine) tryActivateShadowCache(
 			continue
 		}
 		// Verify YouTube playback, Google INNERTUBE_CONTEXT_GL, zero ads, and live googlevideo.com speed.
-		vCtx, vCancel := context.WithTimeout(ctx, 9*time.Second)
-		ytLat, liveKbps, verifiedAF, googleGL, fullOK := scanner.VerifyTransportSlotYouTubeNoAds(vCtx, slot, n.ExitCountryCC)
+		vCtx, vCancel := context.WithTimeout(ctx, 15*time.Second)
+		ytLat, liveKbps, verifiedAF, googleGL, ytDiag, fullOK := scanner.VerifyTransportSlotYouTubeNoAdsDiag(vCtx, slot, n.ExitCountryCC)
 		vCancel()
 		if !fullOK || (cfg.Routing.YouTubeNoAds && !verifiedAF && !allowTurboFallback) {
 			_ = slot.Close()
+			e.addLog("INFO", "youtube", fmt.Sprintf("Теневой кэш отклонён (%s, %s): gl=%s ok=%v af=%v diag=%s",
+				n.ExitIP, n.ExitCountryCC, googleGL, fullOK, verifiedAF, ytDiag))
 			n.AdFreeYT = false
 			continue
 		}
@@ -3395,12 +3399,80 @@ func (e *Engine) ConnectProbedNode(nodeID string) error {
 			if len(n.Candidate.OVPNRaw) == 0 {
 				return errors.New("нет OpenVPN конфигурации для выбранного узла")
 			}
-			p.ConnectNode(n)
-			e.addLog("INFO", "engine", fmt.Sprintf("Подключаем выбранный узел %s (%s)", n.ExitIP, n.ExitCountryCC))
+			e.addLog("INFO", "engine", fmt.Sprintf("Пробуем подключить узел %s (%s)...", n.ExitIP, n.ExitCountryCC))
+			e.mu.RLock()
+			engCtx := e.ctx
+			e.mu.RUnlock()
+			if engCtx == nil {
+				engCtx = context.Background()
+			}
+			slotIdx, derr := p.DialAndAttachManualNode(engCtx, n)
+			if derr != nil {
+				e.removeDeadProbedNode(n)
+				e.addLog("WARN", "engine", fmt.Sprintf("Узел %s (%s) недоступен: %v", n.ExitIP, n.ExitCountryCC, derr))
+				return fmt.Errorf("узел %s (%s) недоступен: %v", n.ExitCountryCC, n.ExitIP, shortManualErr(derr))
+			}
+			e.addLog("INFO", "engine", fmt.Sprintf("Подключён выбранный узел %s (%s) → слот #%d", n.ExitIP, n.ExitCountryCC, slotIdx+1))
 			return nil
 		}
 	}
 	return errors.New("узел не найден в списке проверенных")
+}
+
+func (e *Engine) removeDeadProbedNode(dead scanner.ProbedNode) {
+	deadEP := dead.Candidate.Endpoint()
+	e.mu.Lock()
+	e.removeProbedNodesByPredicateLocked(func(n scanner.ProbedNode) bool {
+		if dead.ExitIP != "" && n.ExitIP == dead.ExitIP {
+			return true
+		}
+		if dead.Candidate.ID != "" && n.Candidate.ID == dead.Candidate.ID {
+			return true
+		}
+		return deadEP != "" && n.Candidate.Endpoint() == deadEP
+	})
+	e.mu.Unlock()
+}
+
+func (e *Engine) removeProbedNodesByPredicateLocked(pred func(scanner.ProbedNode) bool) {
+	if len(e.probedNodes) == 0 {
+		return
+	}
+	filtered := make([]scanner.ProbedNode, 0, len(e.probedNodes))
+	changed := false
+	for _, n := range e.probedNodes {
+		if pred(n) {
+			changed = true
+			continue
+		}
+		filtered = append(filtered, n)
+	}
+	if changed {
+		e.setProbedNodesLocked(filtered)
+	}
+}
+
+func shortManualErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	low := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(low, "no route to host"):
+		return "нет маршрута до узла"
+	case strings.Contains(low, "connection refused"):
+		return "сервер отклонил подключение"
+	case strings.Contains(low, "deadline exceeded") || strings.Contains(low, "i/o timeout") || strings.Contains(low, "timeout"):
+		return "таймаут ответа"
+	case strings.Contains(low, "eof"):
+		return "соединение сброшено"
+	default:
+		msg := strings.TrimSpace(err.Error())
+		if len(msg) > 80 {
+			return msg[:80]
+		}
+		return msg
+	}
 }
 
 func (e *Engine) RotateSlot() (int, error) {
@@ -6018,9 +6090,13 @@ func (e *Engine) maybePromoteWarpEgressForYouTube(ctx context.Context, cfg Confi
 	if transport.IsNil(dedicatedSlot) || wProbe.Mode != transport.WarpPathAWG {
 		return
 	}
-	vCtx, vCancel := context.WithTimeout(ctx, 10*time.Second)
-	ytLat, kbps, af2, gl2, fullOK := scanner.VerifyTransportSlotYouTubeNoAds(vCtx, dedicatedSlot, "CF")
+	vCtx, vCancel := context.WithTimeout(ctx, 18*time.Second)
+	ytLat, kbps, af2, gl2, diag2, fullOK := scanner.VerifyTransportSlotYouTubeNoAdsDiag(vCtx, dedicatedSlot, "CF")
 	vCancel()
+	if !fullOK || !af2 || gl2 == "" || !split.IsNoAdsYouTubeCountry(gl2) {
+		e.addLog("INFO", "youtube", fmt.Sprintf("WARP-egress отклонён (%s): GL=%s ok=%v af=%v %dkbps diag=%s",
+			wProbe.Endpoint, gl2, fullOK, af2, kbps, diag2))
+	}
 
 	// Guard against stale background probe completing after pool changed or Stop().
 	e.mu.RLock()
@@ -6122,18 +6198,18 @@ func (e *Engine) tryFallbackWarpYouTubeHunt(
 			probedSummaries = append(probedSummaries, fmt.Sprintf("#%d(%s)=dial_err", carrierIdx+1, carrierCC))
 			continue
 		}
-		vCtx, vCancel := context.WithTimeout(ctx, 10*time.Second)
-		ytLat, kbps, af, gl, ok := scanner.VerifyTransportSlotYouTubeNoAds(vCtx, wgSlot, "CF")
+		vCtx, vCancel := context.WithTimeout(ctx, 18*time.Second)
+		ytLat, kbps, af, gl, ytDiag, ok := scanner.VerifyTransportSlotYouTubeNoAdsDiag(vCtx, wgSlot, "CF")
 		vCancel()
 		if ok && af && gl != "" && split.IsNoAdsYouTubeCountry(gl) && kbps >= hardFloor && ytLat <= maxPing {
-			if e.adoptWarpYouTubeShadow(p, gw, wgSlot, wProbe, ytLat, kbps, gl, fmt.Sprintf("WARP-AWG через слот #%d, GL=%s без рекламы", carrierIdx+1, gl)) {
+			if e.adoptWarpYouTubeShadow(p, gw, wgSlot, wProbe, ytLat, kbps, gl, fmt.Sprintf("WARP-AWG через слот #%d, GL=%s без рекламы (%s)", carrierIdx+1, gl, ytDiag)) {
 				return true
 			}
 		}
 		if gl == "" {
 			gl = "?"
 		}
-		probedSummaries = append(probedSummaries, fmt.Sprintf("#%d(%s)→GL=%s(ok=%v,af=%v,%dkbps)", carrierIdx+1, carrierCC, gl, ok, af, kbps))
+		probedSummaries = append(probedSummaries, fmt.Sprintf("#%d(%s)→GL=%s(ok=%v,af=%v,%dkbps,%s)", carrierIdx+1, carrierCC, gl, ok, af, kbps, ytDiag))
 		_ = wgSlot.Close()
 	}
 	if len(probedSummaries) > 0 {

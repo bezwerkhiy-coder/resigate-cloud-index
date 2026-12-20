@@ -518,8 +518,8 @@ func LoadSignedIndexWithDialer(
 			if idx, stale, verr := VerifyAndDecodeIndexWithGrace(raw, pubKeys, nowUnix, CloudIndexSoftStaleGrace); verr == nil {
 				if !stale {
 					UpdateRUBypassFromIndex(idx)
-					// Refresh from HTTPS if age > 20m, otherwise return immediately (<2ms)!
-					if len(indexURLs) == 0 || nowUnix-idx.GeneratedAtUnix < 20*60 {
+					// Refresh from HTTPS if age > 10m OR caller explicitly provided a VPN pool dialer to fetch fresh updates.
+					if len(indexURLs) == 0 || (dialFn == nil && nowUnix-idx.GeneratedAtUnix < 10*60) {
 						return idx, "cached_index", nil
 					}
 					if netIdx, netSrc, _, _ := fetchSignedIndexHTTP(ctx, indexURLs, pubKeys, nowUnix, cachePath, dialFn); netIdx != nil {

@@ -2,6 +2,7 @@ package pool
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"sync/atomic"
@@ -186,5 +187,60 @@ func TestConnectSlotOnceUsesDialProxyFnForQueuedModularNode(t *testing.T) {
 	}
 	if dialed.Load() != 1 {
 		t.Fatalf("expected DialProxyFn called once, got %d", dialed.Load())
+	}
+}
+
+func TestDialAndAttachManualNodeMakeBeforeBreak(t *testing.T) {
+	var failDial atomic.Bool
+	failDial.Store(true)
+	p := New(Config{
+		MaxSlots:  2,
+		Blacklist: catalog.NewBlacklist(""),
+		DialProxyFn: func(_ context.Context, node scanner.ProbedNode) (transport.TransportSlot, error) {
+			if failDial.Load() {
+				return nil, errors.New("no route to host")
+			}
+			return newStubManualSlot(node.Candidate.Endpoint(), "vless_xhttp", "VLESS-REALITY"), nil
+		},
+	})
+	defer p.Close()
+
+	// Seed 2 healthy OpenVPN slots.
+	for i := 0; i < 2; i++ {
+		ep := "60.0.0." + string(rune('1'+i)) + ":443"
+		n := scanner.ProbedNode{
+			Candidate:     catalog.Candidate{ID: ep, EntryIP: "60.0.0." + string(rune('1'+i)), Port: 443, Proto: "tcp"},
+			ExitIP:        "60.0.0." + string(rune('1'+i)),
+			ExitCountryCC: "KR",
+			SpeedKbps:     5000,
+			TargetPingMs:  120,
+			Reputation:    scanner.ReputationReport{Tier: "GOLD", CleanCount: 5},
+		}
+		if !p.AttachExternalSlot(n, newStubManualSlot(ep, "openvpn", "tcp"), true) {
+			t.Fatalf("seed slot %d failed", i)
+		}
+	}
+
+	deadNode := scanner.ProbedNode{
+		Candidate: catalog.Candidate{ID: "vless:70.0.0.1:443", EntryIP: "70.0.0.1", Port: 443, Proto: "VLESS-REALITY", Source: "community", ProxyURI: "vless://bad@70.0.0.1:443"},
+		ExitIP:    "70.0.0.1",
+	}
+	if idx, err := p.DialAndAttachManualNode(context.Background(), deadNode); err == nil || idx >= 0 {
+		t.Fatalf("expected error on dead manual node, got idx=%d err=%v", idx, err)
+	}
+	// Both original healthy slots MUST survive untouched!
+	_, _, healthy, _, _, _ := p.Snapshot()
+	if healthy != 2 {
+		t.Fatalf("Make-Before-Break violated: expected 2 healthy slots preserved after manual dial fail, got %d", healthy)
+	}
+
+	// Now succeed -> attaches to non-primary slot and switches primaryIdx to it.
+	failDial.Store(false)
+	goodIdx, err := p.DialAndAttachManualNode(context.Background(), deadNode)
+	if err != nil || goodIdx < 0 {
+		t.Fatalf("expected manual connect success, got idx=%d err=%v", goodIdx, err)
+	}
+	if p.primaryIdx != goodIdx {
+		t.Fatalf("expected primaryIdx=%d, got %d", goodIdx, p.primaryIdx)
 	}
 }

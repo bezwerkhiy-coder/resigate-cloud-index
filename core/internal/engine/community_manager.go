@@ -95,11 +95,11 @@ func (e *Engine) fastBootstrapCloudCommunity(rootCtx context.Context, cfg Config
 		return
 	}
 
-	// If cold direct fetch of SignedIndexV1 timed out or was throttled by the ISP, retry once
-	// right now through the newly-connected VPN pool Slot #1 so all cloud VLESS/HY2/Trojan + VPNGate nodes load!
-	if len(idxURIs) == 0 {
+	// If cold direct fetch of SignedIndexV1 timed out, fell back to cached_index, or returned 0 URIs,
+	// retry once right now through the newly-connected VPN pool Slot #1 so fresh cloud VLESS/HY2/Trojan + AdFreeYT load!
+	if len(idxURIs) == 0 || e.indexFromCache.Load() {
 		if _, _, healthy, _, _, _ := p.Snapshot(); healthy >= 1 {
-			if idxNodes := e.loadSignedIndexNodesWithDialer(cfg, poolDialHost(p, "raw.githubusercontent.com"), 7*time.Second); len(idxNodes) > 0 {
+			if idxNodes := e.loadSignedIndexNodesWithDialer(cfg, poolDialHost(p, "raw.githubusercontent.com"), 8*time.Second); len(idxNodes) > 0 {
 				p.SeedCandidates(idxNodes)
 			}
 			e.mu.RLock()
@@ -107,10 +107,10 @@ func (e *Engine) fastBootstrapCloudCommunity(rootCtx context.Context, cfg Config
 			e.mu.RUnlock()
 		}
 	}
-	maxProbes := 48
-	maxAlive := 18
-	conc := 6
-	bootTimeout := 40 * time.Second
+	maxProbes := 80
+	maxAlive := 20
+	conc := 8
+	bootTimeout := 50 * time.Second
 	synPace := 0
 	if cfg.LowRAMMode {
 		maxProbes = 20
@@ -1011,11 +1011,13 @@ func (e *Engine) connectModularProbedNode(ctx context.Context, p *pool.Pool, n s
 	defer cancel()
 	slot, _, _, _, err := scanner.DialProxyTransportSlotWithOptions(dCtx, n.Candidate.ProxyURI, !n.Candidate.IsCustom)
 	if err != nil {
-		return fmt.Errorf("ошибка подключения %s: %w", n.Candidate.Proto, err)
+		e.removeDeadProbedNode(n)
+		return fmt.Errorf("ошибка подключения %s: %v", n.Candidate.Proto, shortManualErr(err))
 	}
 	if _, herr := slot.ProbeHealth(dCtx, parseDNSAddrs(e.GetConfig().DNSServers)); herr != nil {
 		_ = slot.Close()
-		return fmt.Errorf("узел %s не отвечает: %w", n.Candidate.Proto, herr)
+		e.removeDeadProbedNode(n)
+		return fmt.Errorf("узел %s не отвечает: %v", n.Candidate.Proto, shortManualErr(herr))
 	}
 	slotIdx := p.AttachManualSlot(n, slot)
 	if slotIdx < 0 {

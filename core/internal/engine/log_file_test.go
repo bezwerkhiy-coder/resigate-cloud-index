@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"resigate/core/internal/catalog"
+	"resigate/core/internal/scanner"
 )
 
 func TestRollingCoreLoggerSanitizesAndRotates(t *testing.T) {
@@ -57,5 +58,24 @@ func TestExtractIndexCommunityCandidatesAlwaysExcludesRU(t *testing.T) {
 	got := extractIndexCommunityCandidates(idx, nil)
 	if len(got) != 1 || got[0].Host != "2.2.2.2" {
 		t.Fatalf("expected only DE node, got %+v", got)
+	}
+}
+
+func TestRemoveDeadProbedNode(t *testing.T) {
+	eng := New()
+	dead := scanner.ProbedNode{
+		Candidate: catalog.Candidate{ID: "108.35.28.134:1507", EntryIP: "108.35.28.134", Port: 1507},
+		ExitIP:    "108.35.28.134",
+	}
+	live := scanner.ProbedNode{
+		Candidate: catalog.Candidate{ID: "211.229.113.179:443", EntryIP: "211.229.113.179", Port: 443},
+		ExitIP:    "211.229.113.179",
+	}
+	eng.mu.Lock()
+	eng.setProbedNodesLocked([]scanner.ProbedNode{dead, live})
+	eng.mu.Unlock()
+	eng.removeDeadProbedNode(dead)
+	if len(eng.probedNodes) != 1 || eng.probedNodes[0].ExitIP != "211.229.113.179" {
+		t.Fatalf("expected only live node remaining, got %+v", eng.probedNodes)
 	}
 }

@@ -1103,6 +1103,108 @@ func (p *Pool) AttachManualSlot(node scanner.ProbedNode, tun transport.Transport
 	return chosen
 }
 
+// DialAndAttachManualNode establishes a user-selected node Make-Before-Break:
+// existing healthy slots stay alive until the candidate dials AND passes ProbeHealth.
+// On failure, marks cooldown and returns the real error without dropping any healthy slot.
+func (p *Pool) DialAndAttachManualNode(ctx context.Context, node scanner.ProbedNode) (int, error) {
+	if p == nil || p.ctx.Err() != nil {
+		return -1, errors.New("пул не запущен")
+	}
+	if p.isBlacklisted(node) {
+		return -1, errors.New("узел находится в чёрном списке")
+	}
+	epKey := node.Candidate.Endpoint()
+
+	// If this node is already healthy in a slot, switch primary immediately with zero reconnect.
+	p.mu.Lock()
+	target := p.maxSlots
+	if target > len(p.slots) {
+		target = len(p.slots)
+	}
+	for i := 0; i < target; i++ {
+		s := p.slots[i]
+		s.mu.RLock()
+		match := s.healthy && s.tun != nil && s.tun.Alive() && s.node != nil &&
+			((node.ExitIP != "" && s.node.ExitIP == node.ExitIP) ||
+				(epKey != "" && (s.node.Candidate.Endpoint() == epKey || s.tun.Endpoint() == epKey)))
+		s.mu.RUnlock()
+		if match {
+			p.primaryIdx = i
+			p.mu.Unlock()
+			p.logf("INFO", "основной слот переключён на уже активный слот %d (%s)", i+1, node.ExitIP)
+			return i, nil
+		}
+	}
+	dns := append([]netip.Addr(nil), p.dnsServers...)
+	dialProxyFn := p.dialProxyFn
+	p.mu.Unlock()
+
+	if ctx == nil {
+		ctx = p.ctx
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 9*time.Second)
+	defer cancel()
+
+	var tun transport.TransportSlot
+	var err error
+	if isNonOVPNModularNode(node) {
+		if strings.TrimSpace(node.Candidate.ProxyURI) == "" || dialProxyFn == nil {
+			return -1, errors.New("протокол недоступен для прямого переподключения")
+		}
+		tun, err = dialProxyFn(dialCtx, node)
+	} else {
+		if len(node.Candidate.OVPNRaw) == 0 {
+			return -1, errors.New("нет OpenVPN конфигурации для выбранного узла")
+		}
+		prof, _ := p.deviceProfile.Load().(string)
+		tun, err = ovpn.Start(dialCtx, ovpn.DialOptions{
+			OVPNRaw:           node.Candidate.OVPNRaw,
+			DNSServers:        dns,
+			DialTimeout:       7 * time.Second,
+			KeepaliveInterval: keepaliveForProfile(prof),
+			SkipCertVerify:    true,
+			DPIStrategy:       node.DPIStrategy,
+		})
+	}
+	if err != nil {
+		p.mu.Lock()
+		p.markCooldownLocked(epKey, node.ExitIP, 3*time.Minute)
+		p.mu.Unlock()
+		if p.onSlotOutcome != nil {
+			p.onSlotOutcome(node.Candidate, node.ExitIP, false, 0, 0)
+		}
+		p.logf("WARN", "ручное подключение не удалось (%s): %v", node.ExitIP, err)
+		return -1, err
+	}
+
+	if !isNonOVPNModularNode(node) {
+		probeCtx, pCancel := context.WithTimeout(dialCtx, 3500*time.Millisecond)
+		ms, perr := tun.ProbeHealth(probeCtx, dns)
+		pCancel()
+		if perr != nil {
+			_ = tun.Close()
+			p.mu.Lock()
+			p.markCooldownLocked(epKey, node.ExitIP, 3*time.Minute)
+			p.mu.Unlock()
+			if p.onSlotOutcome != nil {
+				p.onSlotOutcome(node.Candidate, node.ExitIP, false, 0, 0)
+			}
+			p.logf("WARN", "ручное подключение: узел %s не отвечает: %v", node.ExitIP, perr)
+			return -1, fmt.Errorf("узел не отвечает: %w", perr)
+		}
+		if ms > 0 {
+			node.TargetPingMs = ms
+		}
+	}
+
+	idx := p.AttachManualSlot(node, tun)
+	if idx < 0 {
+		_ = tun.Close()
+		return -1, errors.New("не удалось закрепить слот")
+	}
+	return idx, nil
+}
+
 func desiredFastSlots(target int, smartTier bool) int {
 	if !smartTier || target < 3 {
 		return 0
