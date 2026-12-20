@@ -2,12 +2,36 @@ package main
 
 /*
 #include <stdlib.h>
+
+typedef int (*RG_ResolvePkgCb)(int proto, const char* srcIP, int srcPort, const char* dstIP, int dstPort, char* outPkg, int outCap);
+typedef int (*RG_BindFdCb)(int fd, const char* netType);
+
+static RG_ResolvePkgCb g_rgResolvePkg = NULL;
+static RG_BindFdCb     g_rgBindFd     = NULL;
+
+static void rg_set_android_callbacks(void* r, void* b) {
+	__atomic_store_n(&g_rgResolvePkg, (RG_ResolvePkgCb)r, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_rgBindFd,     (RG_BindFdCb)b,     __ATOMIC_RELEASE);
+}
+
+static int rg_call_resolve_pkg(int proto, const char* srcIP, int srcPort, const char* dstIP, int dstPort, char* outPkg, int outCap) {
+	RG_ResolvePkgCb fn = __atomic_load_n(&g_rgResolvePkg, __ATOMIC_ACQUIRE);
+	if (!fn) return 0;
+	return fn(proto, srcIP, srcPort, dstIP, dstPort, outPkg, outCap);
+}
+
+static int rg_call_bind_fd(int fd, const char* netType) {
+	RG_BindFdCb fn = __atomic_load_n(&g_rgBindFd, __ATOMIC_ACQUIRE);
+	if (!fn) return -1;
+	return fn(fd, netType);
+}
 */
 import "C"
 
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -15,6 +39,7 @@ import (
 
 	"resigate/core/internal/catalog"
 	"resigate/core/internal/engine"
+	"resigate/core/internal/netbridge"
 	"resigate/core/internal/tvremote"
 )
 
@@ -46,6 +71,38 @@ var (
 	globalEngine = engine.New()
 	globalTVSrv  = tvremote.New(globalEngine)
 )
+
+//export RG_RegisterAndroidCallbacks
+func RG_RegisterAndroidCallbacks(resolveFn, bindFn unsafe.Pointer) {
+	C.rg_set_android_callbacks(resolveFn, bindFn)
+	var rCb netbridge.ResolvePkgFunc
+	var bCb netbridge.BindSocketFunc
+	if resolveFn != nil {
+		rCb = func(proto int, srcIP string, srcPort int, dstIP string, dstPort int) string {
+			csSrc := C.CString(srcIP)
+			csDst := C.CString(dstIP)
+			defer C.free(unsafe.Pointer(csSrc))
+			defer C.free(unsafe.Pointer(csDst))
+			var buf [256]C.char
+			n := C.rg_call_resolve_pkg(C.int(proto), csSrc, C.int(srcPort), csDst, C.int(dstPort), &buf[0], C.int(len(buf)))
+			if n <= 0 {
+				return ""
+			}
+			return C.GoStringN(&buf[0], n)
+		}
+	}
+	if bindFn != nil {
+		bCb = func(fd int, netType string) error {
+			csNet := C.CString(netType)
+			defer C.free(unsafe.Pointer(csNet))
+			if rc := C.rg_call_bind_fd(C.int(fd), csNet); rc != 0 {
+				return fmt.Errorf("android bindSocket failed rc=%d", rc)
+			}
+			return nil
+		}
+	}
+	netbridge.RegisterCallbacks(rCb, bCb)
+}
 
 func okJSON(extra map[string]any) *C.char {
 	if extra == nil {
@@ -93,6 +150,10 @@ func RG_Start(configJSON *C.char) *C.char {
 
 //export RG_Stop
 func RG_Stop() {
+	// Abort any in-flight Start()/HTTP fetch and detach TUN immediately BEFORE waiting on globalMu
+	// so Stop never stalls behind a slow start or config update.
+	globalEngine.RequestStopFast()
+	globalEngine.DetachTun()
 	globalMu.Lock()
 	defer globalMu.Unlock()
 	globalTVSrv.Stop()
@@ -114,8 +175,14 @@ func RG_DetachTun() {
 
 //export RG_UpdateConfig
 func RG_UpdateConfig(configJSON *C.char) *C.char {
+	if !globalEngine.IsRunning() {
+		return okJSON(map[string]any{"skipped": true})
+	}
 	globalMu.Lock()
 	defer globalMu.Unlock()
+	if !globalEngine.IsRunning() {
+		return okJSON(map[string]any{"skipped": true})
+	}
 
 	cfg := globalEngine.GetConfig()
 	if configJSON != nil {
@@ -203,6 +270,29 @@ func RG_GetSnapshotJSON() *C.char {
 	snap := globalEngine.Snapshot()
 	b, _ := json.Marshal(snap)
 	return C.CString(string(b))
+}
+
+//export RG_GetLiveTelemetryJSON
+func RG_GetLiveTelemetryJSON() *C.char {
+	snap := globalEngine.SnapshotLiveTelemetry()
+	b, _ := json.Marshal(snap)
+	return C.CString(string(b))
+}
+
+//export RG_GetProbedNodesJSON
+func RG_GetProbedNodesJSON(sinceRev C.ulonglong) *C.char {
+	delta := globalEngine.ProbedNodesIfChanged(uint64(sinceRev))
+	b, _ := json.Marshal(delta)
+	return C.CString(string(b))
+}
+
+//export RG_SetNetworkFingerprint
+func RG_SetNetworkFingerprint(fp *C.char) {
+	if fp == nil {
+		globalEngine.SetNetworkFingerprint("")
+		return
+	}
+	globalEngine.SetNetworkFingerprint(C.GoString(fp))
 }
 
 //export RG_GetNotificationSummaryJSON

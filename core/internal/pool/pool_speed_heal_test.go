@@ -158,3 +158,30 @@ func TestRecordSlotStallProbeAndHeal(t *testing.T) {
 		t.Fatal("expected RecordSlotStall to rotate primary away from stalled slot 2")
 	}
 }
+
+func TestOrderedNonWarpHealthySlotsExcludesWarp(t *testing.T) {
+	p := New(Config{MaxSlots: 4, Blacklist: catalog.NewBlacklist(""), SmartTierRouting: true})
+	defer p.Close()
+
+	attachTestSlot(p, 4001, "198.51.100.11", "DE", "GOLD", "tcp", "softether", 70, 12000)
+	attachTestSlot(p, 4002, "162.159.198.1", "CF", "FAST", "WARP-H2", "warp_masque", 40, 25000)
+	attachTestSlot(p, 4003, "162.159.195.1", "CF", "FAST", "WARP-AWG", "warp_awg", 35, 25000)
+	attachTestSlot(p, 4004, "198.51.100.12", "NL", "SILVER", "tcp", "vless_xhttp", 65, 14000)
+
+	all := p.OrderedSingleHopHealthySlots()
+	if len(all) != 4 {
+		t.Fatalf("expected 4 healthy slots, got %d", len(all))
+	}
+	nonWarp := p.OrderedNonWarpHealthySlots()
+	if len(nonWarp) != 2 {
+		t.Fatalf("expected exactly 2 non-WARP healthy slots, got %v", nonWarp)
+	}
+	for _, idx := range nonWarp {
+		p.slots[idx].mu.RLock()
+		tk := p.slots[idx].tun.TransportKind()
+		p.slots[idx].mu.RUnlock()
+		if isWarpTransportKind(tk) {
+			t.Fatalf("OrderedNonWarpHealthySlots leaked WARP slot %d (kind=%s)", idx, tk)
+		}
+	}
+}

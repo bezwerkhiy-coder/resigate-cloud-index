@@ -190,8 +190,9 @@ func (f *FlowProfileCache) RecordShortFlow(host string) TrafficClass {
 
 // ClassifyMidStream promotes an active, still-open flow from ClassDefault into BULK_DOWNLOAD
 // or VIDEO_STREAM before it closes so concurrent Telegram/Instagram bursts dodge saturated slots immediately.
+// Triggers early bulk classification at >=1.2s / >=1 MiB when RX heavily dominates TX.
 func (f *FlowProfileCache) ClassifyMidStream(host string, rxBytes, txBytes uint64, dur time.Duration) TrafficClass {
-	if dur < 3*time.Second || rxBytes < 512*1024 {
+	if dur < 1200*time.Millisecond || rxBytes < 512*1024 {
 		return ClassDefault
 	}
 	h := normalizeHostForRole(host)
@@ -207,6 +208,13 @@ func (f *FlowProfileCache) ClassifyMidStream(host string, rxBytes, txBytes uint6
 		}
 		return ClassBulkDownload
 	}
+	// Fast 1.2s–3s bulk protection: shield concurrent social/messaging traffic immediately while transfer streams.
+	if dur < 3*time.Second {
+		if rxBytes >= 1*1024*1024 && rxBytes > txBytes*10 {
+			return ClassBulkDownload
+		}
+		return ClassDefault
+	}
 	ms := uint64(dur.Milliseconds())
 	if ms > 0 {
 		kbps := (rxBytes * 8) / ms
@@ -220,6 +228,173 @@ func (f *FlowProfileCache) ClassifyMidStream(host string, rxBytes, txBytes uint6
 		}
 	}
 	return ClassDefault
+}
+
+// ClassifyApp infers a coarse TrafficClass from an Android originating package name resolved via UID (API 29+).
+func ClassifyApp(pkg string, isUDP bool) TrafficClass {
+	p := strings.ToLower(strings.TrimSpace(pkg))
+	if p == "" {
+		return ClassDefault
+	}
+	gamePrefixes := []string{
+		"com.tencent.ig", "com.pubg.", "com.mobile.legends", "com.supercell.",
+		"com.dts.freefireth", "com.mihoyo.", "com.activision.callofduty",
+		"com.garena.", "com.roblox.client", "com.innersloth.",
+		"com.mojang.minecraftpe", "com.epicgames.fortnite", "com.valvesoftware.",
+	}
+	for _, gp := range gamePrefixes {
+		if strings.HasPrefix(p, gp) {
+			return ClassVoiceGame
+		}
+	}
+	socialPkgs := []string{
+		"org.telegram.messenger", "org.thunderdog.challegram", "org.telegram.plus",
+		"com.whatsapp", "com.viber.voip", "jp.naver.line.android",
+		"com.instagram.android", "com.discord", "com.vkontakte.android",
+		"com.twitter.android",
+	}
+	for _, sp := range socialPkgs {
+		if p == sp || strings.HasPrefix(p, sp) {
+			if isUDP {
+				// UDP from Telegram/WhatsApp/Discord indicates active voice/video calls.
+				return ClassVoiceGame
+			}
+			return ClassSocialBurst
+		}
+	}
+	videoPkgs := []string{
+		"com.google.android.youtube", "com.google.android.youtube.tv",
+		"com.google.android.apps.youtube.kids", "tv.twitch.android.app",
+		"com.netflix.mediaclient", "com.zhiliaoapp.musically", "com.ss.android.ugc.trill",
+		"org.videolan.vlc", "com.vk.vkvideo", "ru.rutube.app",
+	}
+	for _, vp := range videoPkgs {
+		if p == vp || strings.HasPrefix(p, vp) {
+			return ClassVideoStream
+		}
+	}
+	if strings.Contains(p, "sberbank") || strings.Contains(p, "tinkoff") ||
+		strings.Contains(p, "idamob.tinkoff") || strings.Contains(p, "alfabank") ||
+		strings.Contains(p, "vtb") || strings.Contains(p, "gosuslugi") ||
+		strings.HasPrefix(p, "com.openai.") || strings.HasPrefix(p, "com.anthropic.") {
+		return ClassStrictClean
+	}
+	return ClassDefault
+}
+
+// ClassifyEarlyUDP inspects the first 3–4 UDP datagram lengths and inter-packet intervals (ms)
+// to recognize isochronous VoIP/game ticks (40–360 B every 10–65 ms) vs bulk/QUIC media bursts (>=1000 B avg).
+func ClassifyEarlyUDP(pktLens []int, intervalsMs []int64) TrafficClass {
+	if len(pktLens) < 3 {
+		return ClassDefault
+	}
+	sumLen := 0
+	allSmall := true
+	for _, l := range pktLens {
+		sumLen += l
+		if l < 36 || l > 360 {
+			allSmall = false
+		}
+	}
+	if allSmall && len(intervalsMs) >= 2 {
+		isochronousCount := 0
+		for _, dt := range intervalsMs {
+			if dt >= 10 && dt <= 65 {
+				isochronousCount++
+			}
+		}
+		if isochronousCount >= len(intervalsMs)-1 {
+			return ClassVoiceGame
+		}
+	}
+	avgLen := sumLen / len(pktLens)
+	if avgLen >= 1000 {
+		return ClassVideoStream
+	}
+	return ClassDefault
+}
+
+var sdkWaterfallKeywords = []string{
+	"applovin", "unityads", "vungle", "ironsrc", "isprog", "chartboost",
+	"pangleglobal", "pangle", "mbridge", "inmobi", "adcolony", "mopub",
+	"fyber", "bidswitch", "rubicon", "pubmatic", "appnexus", "adnxs",
+	"criteo", "outbrain", "taboola", "smaato", "digitalturbine",
+	"adjust.com", "appsflyer", "branch.io", "rtb", "prebid", "mediation",
+}
+
+type adWaterfallWindow struct {
+	start time.Time
+	hosts map[string]struct{}
+}
+
+var (
+	adWaterfallMu      sync.Mutex
+	adWaterfallWinMap  = make(map[string]*adWaterfallWindow, 16)
+	adWaterfallBlocked = make(map[string]time.Time, 128)
+)
+
+// ObserveAdWaterfall detects rapid multi-SDK RTB waterfall bursts (3+ distinct ad/tracking SDK hosts
+// queried within 900ms, e.g. at game launch), never affecting allowlisted, YouTube, CDN, or StrictClean hosts.
+func ObserveAdWaterfall(host, srcPkg string, now time.Time) bool {
+	h := normalizeHostForRole(host)
+	if h == "" || IsAdblockAllowed(h) || IsYouTubeHost(h) || IsStrictCleanHost(h) || IsStreamingOrCDNHost(h) || IsMediaOrBulkHost(h) {
+		return false
+	}
+	if IsAdWaterfallBlocked(h, now) {
+		return true
+	}
+	matchedHint := false
+	for _, kw := range sdkWaterfallKeywords {
+		if strings.Contains(h, kw) {
+			matchedHint = true
+			break
+		}
+	}
+	// Require explicit ad/tracker keyword signature even for games so benign game API/CDN/login hosts
+	// opening 3 connections in <900ms at launch are never false-positive blocked.
+	if !matchedHint {
+		return false
+	}
+
+	winKey := srcPkg
+	if winKey == "" {
+		winKey = "__global__"
+	}
+	adWaterfallMu.Lock()
+	defer adWaterfallMu.Unlock()
+	if len(adWaterfallBlocked) > 512 {
+		clear(adWaterfallBlocked)
+	}
+	w, ok := adWaterfallWinMap[winKey]
+	if !ok || now.Sub(w.start) > 900*time.Millisecond {
+		w = &adWaterfallWindow{start: now, hosts: make(map[string]struct{}, 8)}
+		adWaterfallWinMap[winKey] = w
+	}
+	w.hosts[h] = struct{}{}
+	if len(w.hosts) >= 3 && matchedHint {
+		exp := now.Add(15 * time.Minute)
+		for bh := range w.hosts {
+			adWaterfallBlocked[bh] = exp
+		}
+		return true
+	}
+	return false
+}
+
+// IsAdWaterfallBlocked returns true if host was flagged by recent Ad-Waterfall SDK burst detection.
+func IsAdWaterfallBlocked(host string, now time.Time) bool {
+	h := normalizeHostForRole(host)
+	if h == "" {
+		return false
+	}
+	adWaterfallMu.Lock()
+	exp, ok := adWaterfallBlocked[h]
+	if ok && now.After(exp) {
+		delete(adWaterfallBlocked, h)
+		ok = false
+	}
+	adWaterfallMu.Unlock()
+	return ok
 }
 
 // RecordTransferCompleted learns VIDEO_STREAM (>1.5 Mbps sustained >3s) or BULK_DOWNLOAD (>4 MB with RX/TX > 10).

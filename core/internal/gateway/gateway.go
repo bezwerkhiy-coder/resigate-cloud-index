@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"resigate/core/internal/netbridge"
 	"resigate/core/internal/pool"
 	"resigate/core/internal/split"
 )
@@ -28,7 +29,7 @@ type Gateway struct {
 	pool                 *pool.Pool
 	router               *split.Router
 	classifier           *split.FlowProfileCache
-	blockCache           *split.DomainBlockCache
+	blockCache           atomic.Pointer[split.DomainBlockCache]
 	killSwitch           atomic.Bool
 	earlyByteFailover    atomic.Bool
 	dpiDirectFastLane    atomic.Bool
@@ -132,7 +133,7 @@ func (g *Gateway) SetSanitizeProxyHeaders(enabled bool) {
 // SetBlockCache wires the optional 2-step DomainBlockCache (off by default) into gateway routing.
 func (g *Gateway) SetBlockCache(bc *split.DomainBlockCache) {
 	if g != nil {
-		g.blockCache = bc
+		g.blockCache.Store(bc)
 	}
 }
 
@@ -762,8 +763,10 @@ func (g *Gateway) relayStream(
 	}
 
 	// Stage 3 (optional, default OFF): DPI-Direct fast lane via ResiDPI userspace desync
-	// for empirically vetted non-Cloudflare HTTPS hosts. Strictly disabled in Global / Multi-Hop privacy modes!
+	// for empirically vetted non-Cloudflare HTTPS hosts. Strictly disabled for YouTube (handled only
+	// by "ideal country" shadow/pool routing) and in Global / Multi-Hop privacy modes!
 	if g.dpiDirectFastLane.Load() && pinnedSlot < 0 &&
+		!split.IsYouTubeHost(host) &&
 		!g.pool.MultiHopEnabled() &&
 		(g.router == nil || g.router.Mode() != split.ModeGlobal) &&
 		authoritativeHost && split.IsTLSClientHello(firstPacket) && !isIncompleteTLSRecord(firstPacket) {
@@ -787,9 +790,10 @@ func (g *Gateway) relayStream(
 
 	// Stage 2.2 (opt-in beta, OFF by default): DomainBlockCache 2-step direct auto-bypass.
 	// Strictly disabled in Global / Multi-Hop modes and skipped for sensitive/preset domains.
-	if g.blockCache != nil && pinnedSlot < 0 && authoritativeHost &&
-		g.blockCache.IsProbeEligible(host, g.router, g.pool.MultiHopEnabled()) {
-		verdict := g.blockCache.Lookup(host)
+	bc := g.blockCache.Load()
+	if bc != nil && pinnedSlot < 0 && authoritativeHost &&
+		bc.IsProbeEligible(host, g.router, g.pool.MultiHopEnabled()) {
+		verdict := bc.Lookup(host)
 		if verdict == split.BlockUnknown {
 			directDNS, _ := g.directDNS.Load().(string)
 			stepARes := split.ProbeDirectFast(ctx, host, targetAddr, func(pCtx context.Context, h string) (string, error) {
@@ -800,7 +804,7 @@ func (g *Gateway) relayStream(
 				return ip.String(), nil
 			}, nil)
 			if stepARes == split.BlockNeedsVPN {
-				g.blockCache.MarkNeedsVPN(host)
+				bc.MarkNeedsVPN(host)
 				verdict = split.BlockNeedsVPN
 			}
 		}
@@ -812,16 +816,16 @@ func (g *Gateway) relayStream(
 					defer up.Close()
 					if len(firstPacket) > 0 {
 						if _, werr := up.Write(firstPacket); werr != nil {
-							g.blockCache.MarkNeedsVPN(host)
+							bc.MarkNeedsVPN(host)
 							goto proxyFlow
 						}
 					}
 					rxB, _, _ := pipeBidirectionalCounted(ctx, client, clientReader, up)
 					stalled := rxB >= 10*1024 && rxB <= 48*1024
-					g.blockCache.RecordDirectTransfer(host, uint64(rxB), stalled)
+					bc.RecordDirectTransfer(host, uint64(rxB), stalled)
 					return true
 				}
-				g.blockCache.MarkNeedsVPN(host)
+				bc.MarkNeedsVPN(host)
 			}
 		}
 	}
@@ -850,6 +854,13 @@ proxyFlow:
 			targetForCls = dstIP
 		}
 		flowClass = g.classifier.Classify(targetForCls, dstPortNum, false)
+	}
+	if flowClass == split.ClassDefault && dstIP != "" {
+		if pkg := netbridge.LookupRecentIPPackage(dstIP); pkg != "" {
+			if ac := split.ClassifyApp(pkg, false); ac != split.ClassDefault {
+				flowClass = ac
+			}
+		}
 	}
 
 	lbMode, _ := g.lbMode.Load().(string)
@@ -896,7 +907,8 @@ proxyFlow:
 	// For Shadow YouTube streams, prevent cascading across foreign main slots on regional CDN/edge
 	// IP literals (googlevideo/media shards or IP literals without authoritative TLS SNI), and cap
 	// authoritative YouTube API/control domains to at most 1 backup slot re-resolved by SNI.
-	slotOrder = limitShadowSlotOrder(slotOrder, host, targetAddr, authoritativeHost)
+	isBackupAdFree := len(slotOrder) > 1 && slotOrder[0] == pool.ShadowSlotIndex && g.pool != nil && g.pool.IsSlotAdFreeYouTube(slotOrder[1])
+	slotOrder = limitShadowSlotOrderWithCheck(slotOrder, host, targetAddr, authoritativeHost, isBackupAdFree)
 	maxAttempts := len(slotOrder)
 	if maxAttempts > 4 {
 		maxAttempts = 4
@@ -906,12 +918,14 @@ proxyFlow:
 		!split.IsYouTubeHost(host) &&
 		!isIncompleteTLSRecord(firstPacket) &&
 		split.IsIdempotentEarlyPayload(firstPacket)
+	dialT0 := time.Now()
 	upstream, initialReply, usedSlot := g.dialFirstWorkingSlot(ctx, slotOrder[:maxAttempts], host, targetAddr, firstPacket, allowHedge, g.hedgeDelayForTarget(host, dstIP, flowClass))
 
 	if upstream == nil {
 		return false
 	}
 	if usedSlot >= 0 {
+		g.pool.RecordDialOutcome(usedSlot, true, int(time.Since(dialT0).Milliseconds()))
 		g.pool.RecordSuccess(usedSlot)
 		g.pool.BeginStream(usedSlot)
 		defer g.pool.EndStream(usedSlot)
@@ -1245,6 +1259,10 @@ func isIPTarget(targetAddr string) bool {
 }
 
 func limitShadowSlotOrder(slotOrder []int, host, targetAddr string, authoritativeHost bool) []int {
+	return limitShadowSlotOrderWithCheck(slotOrder, host, targetAddr, authoritativeHost, false)
+}
+
+func limitShadowSlotOrderWithCheck(slotOrder []int, host, targetAddr string, authoritativeHost bool, backupAdFree bool) []int {
 	if len(slotOrder) <= 1 || slotOrder[0] != pool.ShadowSlotIndex {
 		return slotOrder
 	}
@@ -1253,6 +1271,10 @@ func limitShadowSlotOrder(slotOrder []int, host, targetAddr string, authoritativ
 	}
 	cleanHost := strings.TrimSuffix(strings.TrimSpace(host), ".")
 	if isIPTarget(targetAddr) && (!authoritativeHost || cleanHost == "" || net.ParseIP(cleanHost) != nil) {
+		return slotOrder[:1]
+	}
+	// Never fail over a Shadow YouTube request to a monetized slot (prevents Cronet H2 ad leakage).
+	if split.IsYouTubeHost(host) && !backupAdFree {
 		return slotOrder[:1]
 	}
 	if len(slotOrder) > 2 {
@@ -1359,7 +1381,9 @@ func isAuthoritativeNegativeDNSErr(err error) bool {
 		strings.Contains(low, "no ipv4 address for") ||
 		strings.Contains(low, "dns rcode rcodenameerror") ||
 		strings.Contains(low, "dns rcode nxdomain") ||
-		strings.Contains(low, "no such host")
+		strings.Contains(low, "no such host") ||
+		strings.Contains(low, "connect tcp 0.0.0.0:") ||
+		strings.Contains(low, "connect tcp [::]:")
 }
 
 // dialFirstWorkingSlot executes staggered hedged dialing on slots 0 & 1 (when >=2 slots and initial
@@ -1443,6 +1467,7 @@ func (g *Gateway) dialFirstWorkingSlot(ctx context.Context, slotOrder []int, hos
 		}
 		if succeeded {
 			for _, f := range failedAttempts {
+				g.pool.RecordDialOutcome(f.slotIdx, false, 0)
 				g.pool.RecordFailoverForTunnel(f.slotIdx, f.tunID)
 			}
 			return

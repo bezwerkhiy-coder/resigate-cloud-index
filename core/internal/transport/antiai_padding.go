@@ -168,3 +168,65 @@ func (c *AntiAIPaddedConn) Read(p []byte) (int, error) {
 	c.pending = c.pending[n:]
 	return n, nil
 }
+
+// BurstReshapeConn breaks directional burst fingerprints on compatible custom bridges (CloudRelay/WebTunnel)
+// by emitting a bounded micro-chaff frame (60–100 B, capped <=12% overhead) after consecutive large outbound writes.
+type BurstReshapeConn struct {
+	*AntiAIPaddedConn
+	mu          sync.Mutex
+	burstWrites int
+	totalReal   uint64
+	totalChaff  uint64
+}
+
+// NewBurstReshapeConn wraps conn with BurstReshape framing gated by m.Active().
+func NewBurstReshapeConn(conn net.Conn, m *AntiAIPaddingMachine) *BurstReshapeConn {
+	return &BurstReshapeConn{
+		AntiAIPaddedConn: NewAntiAIPaddedConn(conn, m),
+	}
+}
+
+// Write forwards payload and injects a lightweight 60–100 B counter-cluster frame every 3 consecutive large bursts.
+func (c *BurstReshapeConn) Write(p []byte) (int, error) {
+	n, err := c.AntiAIPaddedConn.Write(p)
+	if err != nil || n <= 0 || c.machine == nil || !c.machine.Active() {
+		return n, err
+	}
+	c.mu.Lock()
+	c.totalReal += uint64(n)
+	needChaff := false
+	if n >= 512 {
+		c.burstWrites++
+		if c.burstWrites >= 3 {
+			c.burstWrites = 0
+			// Enforce <=12% total burst-reshape overhead budget.
+			if (c.totalChaff+100)*100 <= c.totalReal*12 {
+				needChaff = true
+			}
+		}
+	} else {
+		c.burstWrites = 0
+	}
+	c.mu.Unlock()
+
+	if needChaff {
+		var rnd [1]byte
+		_, _ = rand.Read(rnd[:])
+		chaffLen := 60 + int(rnd[0]%41) // 60..100 B (ack/nudge cluster breaker)
+		frame := make([]byte, 5+chaffLen)
+		frame[0] = antiAIFrameChaff
+		binary.BigEndian.PutUint16(frame[1:3], 0)
+		binary.BigEndian.PutUint16(frame[3:5], uint16(chaffLen))
+		_, _ = rand.Read(frame[5:])
+		c.wmu.Lock()
+		_, cerr := c.Conn.Write(frame)
+		c.wmu.Unlock()
+		if cerr == nil {
+			c.mu.Lock()
+			c.totalChaff += uint64(chaffLen)
+			c.mu.Unlock()
+			c.machine.padBytes.Add(uint64(chaffLen))
+		}
+	}
+	return n, nil
+}

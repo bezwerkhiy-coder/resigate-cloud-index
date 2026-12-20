@@ -5,8 +5,11 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
+
+	"resigate/core/internal/catalog"
 )
 
 func TestQualityCompositeScorePrefersFastLowPingNodes(t *testing.T) {
@@ -90,7 +93,141 @@ func TestQualityCompositeScorePrefersFastLowPingNodes(t *testing.T) {
 	if !pOK || !af || vd != "Cgt123" || gl != "KG" || cdn == "" {
 		t.Fatalf("unexpected ParseYouTubeWatchAds result: pOK=%v af=%v vd=%q gl=%q cdn=%q", pOK, af, vd, gl, cdn)
 	}
+
+	// VerifyWatchNoAdsQuick and verifyFullYouTubeTunnel must REJECT monetized googleGL (US/DE/JP)
+	// even when adPlacements is absent from the HTML payload.
+	monetizedGLHTML := strings.Repeat(" ", 25000) + `<html><script>var ytCfg={"INNERTUBE_CONTEXT_GL":"US","visitorData":"CgtUS"};var ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},"streamingData":{"formats":[{"url":"https://rr1---sn-us.googlevideo.com/videoplayback?a=1"}]}};</script></html>`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(monetizedGLHTML))
+	}))
+	defer srv.Close()
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		u, _ := http.NewRequestWithContext(req.Context(), req.Method, srv.URL+req.URL.RequestURI(), req.Body)
+		return srv.Client().Do(u)
+	})
+	cl := &http.Client{Transport: rt, Timeout: 3 * time.Second}
+	reachable, afQuick := VerifyWatchNoAdsQuick(context.Background(), cl)
+	if !reachable || afQuick {
+		t.Fatalf("expected VerifyWatchNoAdsQuick to reject monetized GL=US (reachable=%v af=%v)", reachable, afQuick)
+	}
+	_, _, afFull, _ := verifyFullYouTubeTunnel(context.Background(), cl, "AL")
+	if afFull {
+		t.Fatalf("expected verifyFullYouTubeTunnel to reject AL exit returning googleGL=US")
+	}
+	_, _, afUS, _ := verifyFullYouTubeTunnel(context.Background(), cl, "US")
+	if afUS {
+		t.Fatalf("expected verifyFullYouTubeTunnel to reject monetized exitCC=US")
+	}
+
+	// Pillar 1 GL ground truth: foreign WARP ("CF") or EU VPS ("NL") returning INNERTUBE_CONTEXT_GL="RU"
+	// with 0 ads + valid thumbnail + CDN burst MUST be accepted as ad-free!
+	ruGLHTML := strings.Repeat(" ", 25000) + `<html><script>var ytCfg={"INNERTUBE_CONTEXT_GL":"RU","visitorData":"CgtRU"};var ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},"streamingData":{"formats":[{"url":"https://rr1---sn-ru.googlevideo.com/videoplayback?a=1"}]}};</script></html>`
+	jpgBytes := make([]byte, 6000)
+	cdnBytes := make([]byte, 90000)
+	srvRU := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "hqdefault.jpg"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(jpgBytes)
+		case strings.Contains(r.URL.Path, "videoplayback"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(cdnBytes)
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(ruGLHTML))
+		}
+	}))
+	defer srvRU.Close()
+	rtRU := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		u, _ := http.NewRequestWithContext(req.Context(), req.Method, srvRU.URL+req.URL.RequestURI(), req.Body)
+		return srvRU.Client().Do(u)
+	})
+	clRU := &http.Client{Transport: rtRU, Timeout: 3 * time.Second}
+	_, kbpsCF, afCF, glCF, okCF := verifyFullYouTubeTunnelWithGL(context.Background(), clRU, "CF")
+	if !okCF || !afCF || glCF != "RU" || kbpsCF <= 0 {
+		t.Fatalf("expected WARP CF with GL=RU to pass ad-free verification, got ok=%v af=%v gl=%q kbps=%d", okCF, afCF, glCF, kbpsCF)
+	}
+	_, _, afNL, glNL, okNL := verifyFullYouTubeTunnelWithGL(context.Background(), clRU, "NL")
+	if !okNL || !afNL || glNL != "RU" {
+		t.Fatalf("expected NL VPS with GL=RU to pass ad-free verification, got ok=%v af=%v gl=%q", okNL, afNL, glNL)
+	}
+
+	// Reject AL exit when Google GL returns newly removed BY or MD!
+	for _, removedGL := range []string{"DE", "BY", "MD"} {
+		badHTML := strings.Repeat(" ", 25000) + `<html><script>var ytCfg={"INNERTUBE_CONTEXT_GL":"` + removedGL + `"};var ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},"streamingData":{"formats":[{"url":"https://rr1.googlevideo.com/videoplayback?a=1"}]}};</script></html>`
+		srvBad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, "hqdefault.jpg") {
+				_, _ = w.Write(jpgBytes)
+				return
+			}
+			if strings.Contains(r.URL.Path, "videoplayback") {
+				_, _ = w.Write(cdnBytes)
+				return
+			}
+			_, _ = w.Write([]byte(badHTML))
+		}))
+		rtBad := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			u, _ := http.NewRequestWithContext(req.Context(), req.Method, srvBad.URL+req.URL.RequestURI(), req.Body)
+			return srvBad.Client().Do(u)
+		})
+		_, _, afBad, _, _ := verifyFullYouTubeTunnelWithGL(context.Background(), &http.Client{Transport: rtBad, Timeout: 3 * time.Second}, "AL")
+		srvBad.Close()
+		if afBad {
+			t.Fatalf("expected AL exit with monetized GL=%s to be rejected", removedGL)
+		}
+	}
+
+	// Reject ambiguous consent-gate (!playable, empty googleGL) on CF exit even if TVHTML5 has no ads.
+	consentHTML := strings.Repeat(" ", 25000) + `<html><title>Before you continue</title></html>`
+	srvConsent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "hqdefault.jpg"):
+			_, _ = w.Write(jpgBytes)
+		case strings.Contains(r.URL.Path, "youtubei/v1/player"):
+			_, _ = w.Write([]byte(`{"playabilityStatus":{"status":"OK"}}`))
+		case strings.Contains(r.URL.Path, "generate_204"):
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			_, _ = w.Write([]byte(consentHTML))
+		}
+	}))
+	defer srvConsent.Close()
+	rtConsent := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		u, _ := http.NewRequestWithContext(req.Context(), req.Method, srvConsent.URL+req.URL.RequestURI(), req.Body)
+		return srvConsent.Client().Do(u)
+	})
+	_, _, afConsent, _, _ := verifyFullYouTubeTunnelWithGL(context.Background(), &http.Client{Transport: rtConsent, Timeout: 3 * time.Second}, "CF")
+	if afConsent {
+		t.Fatalf("expected ambiguous consent-gate on CF with empty googleGL to NOT be marked adFree")
+	}
+
+	// Unmonetized remark / hint detection for VLESS/HY2/Trojan candidates.
+	for _, tc := range []struct {
+		remark string
+		hint   string
+		af     bool
+		want   bool
+	}{
+		{"🇦🇱 Tirana Fast", "", false, true},
+		{"🇷🇺 Moscow Reality", "", false, true},
+		{"🇲🇳 Ulaanbaatar", "", false, true},
+		{"[KH] Phnom Penh", "", false, true},
+		{"Albania VIP", "", false, true},
+		{"Москва 10G", "", false, true},
+		{"🇩🇪 Frankfurt", "", false, false},
+		{"🇳🇱 Amsterdam", "NL", true, true},
+	} {
+		got, _ := IsLikelyAdFreeProxyCandidate(catalog.ProxyCandidate{Remark: tc.remark, CountryHint: tc.hint, AdFreeYT: tc.af})
+		if got != tc.want {
+			t.Fatalf("IsLikelyAdFreeProxyCandidate(%q, hint=%q, af=%v) = %v, want %v", tc.remark, tc.hint, tc.af, got, tc.want)
+		}
+	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestApplyFunctionalTierAndAbuseProtection(t *testing.T) {
 	// 1. Clean datacenter VPS (flagged only as hosting/vpn) that passes HTTPS functional check -> FAST.

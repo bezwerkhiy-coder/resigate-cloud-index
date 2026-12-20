@@ -3,6 +3,7 @@ package ovpn
 import (
 	"crypto/rand"
 	"encoding/binary"
+	"math"
 	"net"
 	"sort"
 	"strings"
@@ -320,19 +321,52 @@ func SplitTLSClientHelloRecord(clientHello []byte, splitPayloadPositions ...int)
 	return records, len(records) >= 2
 }
 
+type banditArm struct {
+	wins          float64
+	trials        float64
+	consecFails   int
+	cooldownUntil time.Time
+	lastUpdated   time.Time
+}
+
+// WilsonLowerBound returns the lower bound of the 95% (z=1.96) Wilson score confidence interval.
+func WilsonLowerBound(wins, trials float64) float64 {
+	if trials <= 0 || wins <= 0 {
+		return 0
+	}
+	if wins > trials {
+		wins = trials
+	}
+	const z = 1.96
+	const z2 = z * z
+	p := wins / trials
+	denom := 1.0 + z2/trials
+	center := p + z2/(2.0*trials)
+	rad := z * math.Sqrt((p*(1.0-p)+z2/(4.0*trials))/trials)
+	val := (center - rad) / denom
+	if val < 0 {
+		return 0
+	}
+	return val
+}
+
 // CircularOrchestrator tracks per-target (host or VPN endpoint) failures, early RSTs, and 16 KiB stalls,
-// rotating automatically through ordered evasion strategies and locking onto the network winner.
+// combining fast circular rotation on faults with Wilson Score Lower Bound ranking and per-network caching.
 type CircularOrchestrator struct {
-	mu            sync.Mutex
-	strategies    []string
-	entries       map[string]*circularEntry
-	networkWinner string
+	mu             sync.Mutex
+	strategies     []string
+	entries        map[string]*circularEntry
+	networkWinner  string
+	networkProfile string
+	profileWinners map[string]string
+	globalArms     map[string][]banditArm
 }
 
 type circularEntry struct {
 	stratIdx    int
 	consecFails int
 	lastUpdated time.Time
+	arms        []banditArm
 }
 
 func NewCircularOrchestrator(strategies []string) *CircularOrchestrator {
@@ -341,8 +375,11 @@ func NewCircularOrchestrator(strategies []string) *CircularOrchestrator {
 		cp = []string{DesyncStratPlain}
 	}
 	return &CircularOrchestrator{
-		strategies: cp,
-		entries:    make(map[string]*circularEntry, 128),
+		strategies:     cp,
+		entries:        make(map[string]*circularEntry, 128),
+		networkProfile: "default",
+		profileWinners: make(map[string]string, 8),
+		globalArms:     make(map[string][]banditArm, 8),
 	}
 }
 
@@ -383,6 +420,134 @@ func (o *CircularOrchestrator) Strategies() []string {
 	return append([]string(nil), o.strategies...)
 }
 
+func (o *CircularOrchestrator) ensureGlobalArmsLocked(prof string) []banditArm {
+	if prof == "" {
+		prof = o.networkProfile
+		if prof == "" {
+			prof = "default"
+		}
+	}
+	arms := o.globalArms[prof]
+	if len(arms) != len(o.strategies) {
+		arms = make([]banditArm, len(o.strategies))
+		o.globalArms[prof] = arms
+	}
+	return arms
+}
+
+func decayArmsLocked(arms []banditArm, now time.Time) {
+	for i := range arms {
+		if arms[i].trials > 0 && !arms[i].lastUpdated.IsZero() && now.Sub(arms[i].lastUpdated) > 30*time.Minute {
+			arms[i].wins *= 0.5
+			arms[i].trials *= 0.5
+			arms[i].cooldownUntil = time.Time{}
+			arms[i].lastUpdated = now
+		} else if arms[i].trials > 80 {
+			arms[i].wins *= 0.5
+			arms[i].trials *= 0.5
+		}
+	}
+}
+
+func selectBestArmLocked(arms []banditArm, currentIdx int, now time.Time) int {
+	n := len(arms)
+	if n == 0 {
+		return 0
+	}
+	if currentIdx < 0 || currentIdx >= n {
+		currentIdx = 0
+	}
+	bestIdx := -1
+	bestScore := -1.0
+	for off := 1; off <= n; off++ {
+		idx := (currentIdx + off) % n
+		a := &arms[idx]
+		if !a.cooldownUntil.IsZero() && now.Before(a.cooldownUntil) {
+			continue
+		}
+		score := WilsonLowerBound(a.wins, a.trials)
+		if score > bestScore {
+			bestScore = score
+			bestIdx = idx
+		}
+	}
+	if bestIdx >= 0 && bestScore > 0 {
+		return bestIdx
+	}
+	for off := 1; off <= n; off++ {
+		idx := (currentIdx + off) % n
+		a := &arms[idx]
+		if (!a.cooldownUntil.IsZero() && now.Before(a.cooldownUntil)) || a.trials > 0 {
+			continue
+		}
+		return idx
+	}
+	if bestIdx >= 0 {
+		return bestIdx
+	}
+	soonestIdx := (currentIdx + 1) % n
+	soonestAt := arms[soonestIdx].cooldownUntil
+	for off := 1; off <= n; off++ {
+		idx := (currentIdx + off) % n
+		if arms[idx].cooldownUntil.Before(soonestAt) {
+			soonestAt = arms[idx].cooldownUntil
+			soonestIdx = idx
+		}
+	}
+	return soonestIdx
+}
+
+// SetNetworkProfile binds per-network Wilson statistics and restores cached winner for this network fingerprint.
+func (o *CircularOrchestrator) SetNetworkProfile(profileKey string) {
+	prof := strings.TrimSpace(profileKey)
+	if prof == "" {
+		prof = "default"
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.networkProfile == prof {
+		return
+	}
+	o.networkProfile = prof
+	clear(o.entries)
+	o.networkWinner = o.profileWinners[prof]
+}
+
+// ExportWinners returns a copy of learned winners keyed by network fingerprint.
+func (o *CircularOrchestrator) ExportWinners() map[string]string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := make(map[string]string, len(o.profileWinners))
+	for k, v := range o.profileWinners {
+		out[k] = v
+	}
+	return out
+}
+
+// ImportWinners restores cached per-network winners loaded from disk.
+func (o *CircularOrchestrator) ImportWinners(winners map[string]string) {
+	if len(winners) == 0 {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for k, v := range winners {
+		if k == "" || o.indexOfLocked(v) < 0 {
+			continue
+		}
+		o.profileWinners[k] = v
+		if k == o.networkProfile && o.networkWinner == "" {
+			o.networkWinner = v
+		}
+	}
+}
+
+func (o *CircularOrchestrator) RawNetworkWinner() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.networkWinner
+}
+
 func (o *CircularOrchestrator) NetworkWinner() string {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -398,6 +563,9 @@ func (o *CircularOrchestrator) SetNetworkWinner(strat string) {
 	for _, s := range o.strategies {
 		if s == strat {
 			o.networkWinner = strat
+			if o.networkProfile != "" {
+				o.profileWinners[o.networkProfile] = strat
+			}
 			return
 		}
 	}
@@ -415,29 +583,74 @@ func (o *CircularOrchestrator) Pick(key string) string {
 		return first
 	}
 	k := strings.ToLower(strings.TrimSpace(key))
+	now := time.Now()
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if k != "" {
-		if e, ok := o.entries[k]; ok && time.Since(e.lastUpdated) < 45*time.Minute {
+		if e, ok := o.entries[k]; ok && now.Sub(e.lastUpdated) < 45*time.Minute {
+			if len(e.arms) == len(o.strategies) {
+				decayArmsLocked(e.arms, now)
+				cur := &e.arms[e.stratIdx%len(o.strategies)]
+				if !cur.cooldownUntil.IsZero() && now.Before(cur.cooldownUntil) {
+					e.stratIdx = selectBestArmLocked(e.arms, e.stratIdx, now)
+				}
+			}
 			return o.strategies[e.stratIdx%len(o.strategies)]
 		}
 	}
 	if o.networkWinner != "" {
 		return o.networkWinner
 	}
+	arms := o.ensureGlobalArmsLocked(o.networkProfile)
+	decayArmsLocked(arms, now)
+	bestScore := 0.0
+	bestIdx := -1
+	for i := range arms {
+		if s := WilsonLowerBound(arms[i].wins, arms[i].trials); s > bestScore {
+			bestScore = s
+			bestIdx = i
+		}
+	}
+	if bestIdx >= 0 {
+		return o.strategies[bestIdx]
+	}
 	return o.strategies[0]
 }
 
 func (o *CircularOrchestrator) RecordSuccess(key, strat string) {
 	k := strings.ToLower(strings.TrimSpace(key))
+	now := time.Now()
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	idx := o.indexOfLocked(strat)
 	if idx < 0 {
 		return
 	}
+	gArms := o.ensureGlobalArmsLocked(o.networkProfile)
+	gArms[idx].wins += 1.0
+	gArms[idx].trials += 1.0
+	gArms[idx].consecFails = 0
+	gArms[idx].cooldownUntil = time.Time{}
+	gArms[idx].lastUpdated = now
+
 	if o.networkWinner == "" {
 		o.networkWinner = strat
+		if o.networkProfile != "" {
+			o.profileWinners[o.networkProfile] = strat
+		}
+	} else {
+		wIdx := o.indexOfLocked(o.networkWinner)
+		curW := 0.0
+		if wIdx >= 0 {
+			curW = WilsonLowerBound(gArms[wIdx].wins, gArms[wIdx].trials)
+		}
+		candW := WilsonLowerBound(gArms[idx].wins, gArms[idx].trials)
+		if candW > curW+0.08 && gArms[idx].trials >= 2 {
+			o.networkWinner = strat
+			if o.networkProfile != "" {
+				o.profileWinners[o.networkProfile] = strat
+			}
+		}
 	}
 	if k == "" {
 		return
@@ -445,17 +658,26 @@ func (o *CircularOrchestrator) RecordSuccess(key, strat string) {
 	if len(o.entries) > 512 {
 		clear(o.entries)
 	}
-	o.entries[k] = &circularEntry{
-		stratIdx:    idx,
-		consecFails: 0,
-		lastUpdated: time.Now(),
+	e, ok := o.entries[k]
+	if !ok || len(e.arms) != len(o.strategies) {
+		e = &circularEntry{arms: make([]banditArm, len(o.strategies))}
+		o.entries[k] = e
 	}
+	e.stratIdx = idx
+	e.consecFails = 0
+	e.lastUpdated = now
+	e.arms[idx].wins += 1.0
+	e.arms[idx].trials += 1.0
+	e.arms[idx].consecFails = 0
+	e.arms[idx].cooldownUntil = time.Time{}
+	e.arms[idx].lastUpdated = now
 }
 
 // RecordFailure records a failure for (key, strat). Instant rotation occurs on 16 KiB stalls or early RSTs;
-// generic timeouts rotate after 2 consecutive failures.
+// generic timeouts rotate after 2 consecutive failures, placing failing arms in short cooldown.
 func (o *CircularOrchestrator) RecordFailure(key, strat, reason string) string {
 	k := strings.ToLower(strings.TrimSpace(key))
+	now := time.Now()
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if len(o.entries) > 512 {
@@ -467,17 +689,43 @@ func (o *CircularOrchestrator) RecordFailure(key, strat, reason string) string {
 		if idx < 0 {
 			idx = 0
 		}
-		e = &circularEntry{stratIdx: idx}
+		e = &circularEntry{
+			stratIdx: idx,
+			arms:     make([]banditArm, len(o.strategies)),
+		}
 		if k != "" {
 			o.entries[k] = e
 		}
 	}
+	if len(e.arms) != len(o.strategies) {
+		e.arms = make([]banditArm, len(o.strategies))
+	}
+	idx := o.indexOfLocked(strat)
+	if idx < 0 {
+		idx = e.stratIdx % len(o.strategies)
+	}
 	e.consecFails++
-	e.lastUpdated = time.Now()
+	e.lastUpdated = now
+	e.arms[idx].consecFails++
+	e.arms[idx].lastUpdated = now
+
 	instantRotate := reason == "16kb_stall" || reason == "early_rst" || reason == "tls_reset"
 	if instantRotate || e.consecFails >= 2 {
-		e.stratIdx = (e.stratIdx + 1) % len(o.strategies)
+		cool := 2 * time.Minute
+		if instantRotate {
+			cool = 3 * time.Minute
+		}
+		e.arms[idx].trials += 1.0
+		e.arms[idx].consecFails = 0
+		e.arms[idx].cooldownUntil = now.Add(cool)
+		gArms := o.ensureGlobalArmsLocked(o.networkProfile)
+		gArms[idx].trials += 1.0
+		gArms[idx].lastUpdated = now
+
+		e.stratIdx = selectBestArmLocked(e.arms, idx, now)
 		e.consecFails = 0
+	} else {
+		e.arms[idx].trials += 0.5
 	}
 	return o.strategies[e.stratIdx]
 }
@@ -486,6 +734,10 @@ func (o *CircularOrchestrator) ResetAll() {
 	o.mu.Lock()
 	clear(o.entries)
 	o.networkWinner = ""
+	if o.networkProfile != "" {
+		delete(o.profileWinners, o.networkProfile)
+		delete(o.globalArms, o.networkProfile)
+	}
 	o.mu.Unlock()
 }
 

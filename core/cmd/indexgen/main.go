@@ -13,17 +13,25 @@ import (
 	"time"
 
 	"resigate/core/internal/catalog"
+	"resigate/core/internal/ovpn"
 	"resigate/core/internal/scanner"
+	"resigate/core/internal/split"
+	"resigate/core/internal/transport"
+	"strings"
 )
 
 func main() {
 	outPath := flag.String("out", "index_v1.json.gz", "output path for gzipped signed index")
 	privHex := flag.String("privkey", os.Getenv("RESIGATE_INDEX_PRIVKEY"), "hex-encoded 64-byte Ed25519 private key")
 	genKey := flag.Bool("gen-key", false, "generate a fresh Ed25519 keypair and exit")
-	ttl := flag.Duration("ttl", 6*time.Hour, "index validity TTL")
-	maxNodes := flag.Int("max-nodes", 100, "maximum VPNGate nodes to include")
-	includeCommunity := flag.Bool("include-community", false, "also probe & include live verified VLESS/Hysteria2 community nodes")
-	maxCommunity := flag.Int("max-community", 40, "maximum verified VLESS/Hysteria2 community nodes to include")
+	ttl := flag.Duration("ttl", 24*time.Hour, "index validity TTL")
+	maxNodes := flag.Int("max-nodes", 220, "maximum VPNGate nodes to include")
+	includeCommunity := flag.Bool("include-community", false, "also probe & include live verified VLESS/Hysteria2/Trojan community nodes")
+	maxCommunity := flag.Int("max-community", 120, "maximum verified VLESS/Hysteria2/Trojan community nodes to include")
+	maxProbes := flag.Int("max-probes", 1400, "maximum community candidates to probe in CI")
+	concurrency := flag.Int("concurrency", 32, "parallel community probe workers in CI")
+	probeYTAdFree := flag.Bool("probe-yt-adfree", true, "run dedicated shadow YouTube ad-free verification pass in CI")
+	maxYTAdFree := flag.Int("max-yt-adfree", 12, "maximum verified AdFreeYT shadow nodes to emit in CI")
 	probe := flag.Bool("probe", false, "run live TCP/tunnel probing before emitting index")
 	sample := flag.Bool("sample", false, "generate deterministic smoke-test sample index offline")
 	flag.Parse()
@@ -92,7 +100,7 @@ func main() {
 				CleanOracles: oracles,
 				PingMs:       45 + (i%60),
 				SpeedKbps:    18000 - (i%12)*700,
-				AdFreeYT:     cc == "AL" || cc == "MD",
+				AdFreeYT:     cc == "AL" || cc == "MM" || cc == "MN",
 				PKIRef:       catalog.PKIRefVPNGateDefault,
 			})
 		}
@@ -162,8 +170,18 @@ func main() {
 			}
 		}
 
+		catSummary := &catalog.IndexCatalogSummary{
+			RawStandard: len(idx.Nodes),
+		}
+		if warpClean := transport.ProbeWarpCleanEndpoints(ctx, transport.DefaultWarpEndpoints, 12); len(warpClean) > 0 {
+			idx.WarpEndpoints = warpClean
+			catSummary.WarpEndpoints = len(warpClean) + len(transport.DefaultWarpAWGEndpoints)
+		}
+
+		var allCommCands []catalog.ProxyCandidate
+		var fastEUCommCands []catalog.ProxyCandidate
 		if *includeCommunity && *maxCommunity > 0 {
-			commCtx, commCancel := context.WithTimeout(context.Background(), 110*time.Second)
+			commCtx, commCancel := context.WithTimeout(context.Background(), 180*time.Second)
 			defer commCancel()
 			type feedReq struct {
 				url string
@@ -182,7 +200,7 @@ func main() {
 			}
 			resCh := make(chan feedRes, len(feeds))
 			var fwg sync.WaitGroup
-			sem := make(chan struct{}, 4)
+			sem := make(chan struct{}, 6)
 			for _, f := range feeds {
 				fwg.Add(1)
 				go func(req feedReq) {
@@ -193,7 +211,7 @@ func main() {
 					case <-commCtx.Done():
 						return
 					}
-					fCtx, fCancel := context.WithTimeout(commCtx, 8*time.Second)
+					fCtx, fCancel := context.WithTimeout(commCtx, 10*time.Second)
 					body, _, ferr := catalog.FetchSubscription(fCtx, req.url, nil)
 					fCancel()
 					if ferr != nil || len(body) == 0 {
@@ -209,7 +227,7 @@ func main() {
 			}()
 
 			var cands []catalog.ProxyCandidate
-			seen := make(map[string]struct{}, 1024)
+			seen := make(map[string]struct{}, 4096)
 			for fr := range resCh {
 				for _, c := range fr.cands {
 					k := c.DedupKey
@@ -221,24 +239,59 @@ func main() {
 					}
 					seen[k] = struct{}{}
 					cands = append(cands, c)
+					switch c.Protocol {
+					case "vless":
+						catSummary.RawVLESS++
+					case "hysteria2":
+						catSummary.RawHysteria2++
+					case "trojan":
+						catSummary.RawTrojan++
+					}
 				}
 			}
+			allCommCands = cands
 			if len(cands) > 0 {
+				probeTarget := *maxCommunity * 2
+				if probeTarget < 160 {
+					probeTarget = 160
+				}
 				verified, stats := scanner.RunCommunityScan(commCtx, scanner.CommunityScanConfig{
 					Candidates:        cands,
 					ExcludedCountries: opts.ExcludedCountries,
-					MaxAlive:          *maxCommunity,
-					MaxProbes:         320,
-					Concurrency:       16,
+					MaxAlive:          probeTarget,
+					MaxProbes:         *maxProbes,
+					Concurrency:       *concurrency,
+					FastCommunityMode: true,
 				}, nil)
-				fmt.Printf("community probe: cands=%d probed=%d reachable=%d verified=%d (failDial=%d fail204=%d failSlow=%d failDNS=%d failGeo=%d)\n",
-					len(cands), stats.Probed, stats.TCPReachable, stats.Verified,
-					stats.FailDial, stats.Fail204, stats.FailSlow, stats.FailDNS, stats.FailGeo)
-				for _, n := range verified {
-					tk := "vless_xhttp"
-					if n.Candidate.Proto == "HY2" || n.Candidate.Proto == "HY2-OBFS" {
-						tk = "hysteria2"
+				selected := selectDiverseCommunityNodes(verified, *maxCommunity)
+				for _, vn := range selected {
+					if vn.Candidate.ProxyURI != "" && vn.SpeedKbps >= 1500 && len(fastEUCommCands) < 35 {
+						normProto := "vless"
+						uLow := strings.ToLower(vn.Candidate.ProxyURI)
+						switch {
+						case strings.HasPrefix(uLow, "hy2://") || strings.HasPrefix(uLow, "hysteria2://"):
+							normProto = "hysteria2"
+						case strings.HasPrefix(uLow, "trojan://"):
+							normProto = "trojan"
+						case strings.HasPrefix(uLow, "webtunnel://"):
+							normProto = "webtunnel"
+						}
+						fastEUCommCands = append(fastEUCommCands, catalog.ProxyCandidate{
+							URI:         vn.Candidate.ProxyURI,
+							Protocol:    normProto,
+							Host:        vn.Candidate.EntryIP,
+							Port:        vn.Candidate.Port,
+							SourceName:  "cloud_index_eu",
+							CountryHint: strings.ToUpper(vn.ExitCountryCC),
+							AdFreeYT:    vn.AdFreeYT,
+						})
 					}
+				}
+				fmt.Printf("community probe: cands=%d probed=%d reachable=%d verified=%d selected=%d (failDial=%d fail204=%d failSlow=%d failDNS=%d failGeo=%d)\n",
+					len(cands), stats.Probed, stats.TCPReachable, stats.Verified, len(selected),
+					stats.FailDial, stats.Fail204, stats.FailSlow, stats.FailDNS, stats.FailGeo)
+				for _, n := range selected {
+					tk := communityTransportKind(n.Candidate.Proto)
 					idx.Nodes = append(idx.Nodes, catalog.IndexNode{
 						ID:            n.Candidate.ID,
 						IP:            n.Candidate.EntryIP,
@@ -252,12 +305,21 @@ func main() {
 						CleanOracles:  n.Reputation.CleanCount,
 						PingMs:        n.TargetPingMs,
 						SpeedKbps:     n.SpeedKbps,
+						AdFreeYT:      n.AdFreeYT,
 						TransportKind: tk,
 						URI:           n.Candidate.ProxyURI,
 					})
 				}
 			}
 		}
+		if *probe && *probeYTAdFree && *maxYTAdFree > 0 {
+			ytCtx, ytCancel := context.WithTimeout(context.Background(), 80*time.Second)
+			ytNodes := probeIndexAdFreeYouTubeNodes(ytCtx, allCommCands, fastEUCommCands, *maxYTAdFree, *concurrency)
+			ytCancel()
+			mergedCount := mergeAdFreeYouTubeNodes(idx, ytNodes, *maxYTAdFree)
+			fmt.Printf("youtube ad-free probe: verified=%d merged=%d\n", len(ytNodes), mergedCount)
+		}
+		idx.CatalogSummary = catSummary
 	}
 
 	if err := catalog.SignIndex(idx, priv); err != nil {
@@ -281,4 +343,299 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Printf("OK: wrote %s (%d nodes, %d bytes gzip)\n", *outPath, len(idx.Nodes), len(gzBytes))
+}
+
+// selectDiverseCommunityNodes enforces protocol & country diversity quotas when picking top community nodes
+// for SignedIndexV1 so Hysteria2, VLESS-Reality, VLESS-CDN, and Trojan all remain represented.
+func selectDiverseCommunityNodes(verified []scanner.ProbedNode, limit int) []scanner.ProbedNode {
+	if len(verified) <= limit || limit <= 0 {
+		return verified
+	}
+	quotas := map[string]int{
+		"hysteria2": limit * 30 / 100,
+		"vless":     limit * 50 / 100,
+		"extra":     limit * 20 / 100,
+	}
+	picked := make([]bool, len(verified))
+	protoCnt := make(map[string]int, 4)
+	ccCnt := make(map[string]int, 24)
+	out := make([]scanner.ProbedNode, 0, limit)
+	maxPerCC := max(limit/6, 6)
+
+	// Pass 1: Respect protocol quotas and per-country diversity ceiling.
+	for i, n := range verified {
+		if len(out) >= limit {
+			break
+		}
+		b := scanner.ClassifyProtocolBucket(n.Candidate.Proto, "", n.Candidate.Source)
+		q := quotas[b]
+		if q <= 0 {
+			q = limit / 5
+		}
+		cc := strings.ToUpper(strings.TrimSpace(n.ExitCountryCC))
+		if protoCnt[b] < q && (cc == "" || ccCnt[cc] < maxPerCC) {
+			picked[i] = true
+			protoCnt[b]++
+			if cc != "" {
+				ccCnt[cc]++
+			}
+			out = append(out, n)
+		}
+	}
+	// Pass 2: Fill remaining slots with fastest verified nodes.
+	for i, n := range verified {
+		if len(out) >= limit {
+			break
+		}
+		if !picked[i] {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func communityTransportKind(proto string) string {
+	pLow := strings.ToLower(proto)
+	switch {
+	case strings.HasPrefix(pLow, "hy2") || strings.HasPrefix(pLow, "hysteria"):
+		return "hysteria2"
+	case strings.HasPrefix(pLow, "trojan"):
+		return "trojan"
+	case strings.Contains(pLow, "webtunnel"):
+		return "webtunnel"
+	default:
+		return "vless_xhttp"
+	}
+}
+
+func probeIndexAdFreeYouTubeNodes(
+	ctx context.Context,
+	allCommCands []catalog.ProxyCandidate,
+	fastEUCommCands []catalog.ProxyCandidate,
+	maxYTAdFree int,
+	concurrency int,
+) []catalog.IndexNode {
+	if maxYTAdFree <= 0 || ctx.Err() != nil {
+		return nil
+	}
+	// Collect OpenVPN unmonetized/RU shadow candidates separately (ignoring general ExcludedCountries).
+	ovpnFilter := catalog.FilterOptions{
+		ExcludeTsukuba: true,
+		IncludeUDP:     true,
+	}
+	var ovpnCands []catalog.Candidate
+	if fetched, _, err := catalog.Fetch(ctx, nil, ovpnFilter, nil); err == nil {
+		for _, c := range fetched {
+			if split.IsNoAdsYouTubeCountry(c.CountryShort) {
+				ovpnCands = append(ovpnCands, c)
+			}
+		}
+	}
+	if len(ovpnCands) > 30 {
+		ovpnCands = ovpnCands[:30]
+	}
+
+	// Collect likely unmonetized/RU-hinted community proxies + up to 35 fast general EU community nodes.
+	var proxyQueue []catalog.ProxyCandidate
+	seenProxy := make(map[string]struct{}, 128)
+	addProxy := func(pc catalog.ProxyCandidate) {
+		k := strings.ToLower(pc.Protocol) + ":" + strings.ToLower(pc.Host) + ":" + fmt.Sprintf("%d", pc.Port)
+		if _, dup := seenProxy[k]; dup {
+			return
+		}
+		seenProxy[k] = struct{}{}
+		proxyQueue = append(proxyQueue, pc)
+	}
+	for _, c := range allCommCands {
+		if ok, cc := scanner.IsLikelyAdFreeProxyCandidate(c); ok {
+			if cc != "" {
+				c.CountryHint = cc
+			}
+			addProxy(c)
+			if len(proxyQueue) >= 80 {
+				break
+			}
+		}
+	}
+	for _, c := range fastEUCommCands {
+		addProxy(c)
+	}
+
+	type workItem struct {
+		ovpn  *catalog.Candidate
+		proxy *catalog.ProxyCandidate
+	}
+	items := make([]workItem, 0, len(ovpnCands)+len(proxyQueue))
+	for i := range proxyQueue {
+		pc := proxyQueue[i]
+		items = append(items, workItem{proxy: &pc})
+	}
+	for i := range ovpnCands {
+		oc := ovpnCands[i]
+		items = append(items, workItem{ovpn: &oc})
+	}
+	if len(items) == 0 {
+		return nil
+	}
+
+	workers := concurrency
+	if workers <= 0 || workers > 12 {
+		workers = 12
+	}
+	if workers > len(items) {
+		workers = len(items)
+	}
+
+	jobs := make(chan workItem, len(items))
+	for _, it := range items {
+		jobs <- it
+	}
+	close(jobs)
+
+	var mu sync.Mutex
+	results := make([]catalog.IndexNode, 0, maxYTAdFree)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for it := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				mu.Lock()
+				full := len(results) >= maxYTAdFree
+				mu.Unlock()
+				if full {
+					return
+				}
+				pCtx, pCancel := context.WithTimeout(ctx, 14*time.Second)
+				var node *catalog.IndexNode
+				if it.proxy != nil {
+					pc := *it.proxy
+					slot, host, port, remark, err := scanner.DialProxyTransportSlotWithOptions(pCtx, pc.URI, !pc.Trusted)
+					if err == nil && slot != nil {
+						hintCC := strings.ToUpper(strings.TrimSpace(pc.CountryHint))
+						if hintCC == "" {
+							hintCC, _ = scanner.ParseCountryHintFromRemark(remark)
+						}
+						lat, kbps, af, gl, ok := scanner.VerifyTransportSlotYouTubeNoAds(pCtx, slot, hintCC)
+						_ = slot.Close()
+						if ok && af && kbps >= 1500 && lat <= 1800 && gl != "" && split.IsNoAdsYouTubeCountry(gl) {
+							cc := hintCC
+							if cc == "" {
+								cc = gl
+							}
+							badge := slot.ProtocolBadge()
+							node = &catalog.IndexNode{
+								ID:            strings.ToLower(pc.Protocol) + ":" + fmt.Sprintf("%s:%d", host, port),
+								IP:            host,
+								Port:          port,
+								Proto:         badge,
+								CC:            cc,
+								Country:       cc,
+								ISP:           pc.SourceName,
+								Tier:          "FAST",
+								PingMs:        lat,
+								SpeedKbps:     kbps,
+								AdFreeYT:      true,
+								TransportKind: communityTransportKind(badge),
+								URI:           pc.URI,
+							}
+						}
+					}
+				} else if it.ovpn != nil {
+					oc := *it.ovpn
+					if len(oc.OVPNRaw) > 0 {
+						tun, err := ovpn.Start(pCtx, ovpn.DialOptions{
+							OVPNRaw:        oc.OVPNRaw,
+							DialTimeout:    4200 * time.Millisecond,
+							SkipCertVerify: true,
+						})
+						if err == nil && tun != nil {
+							lat, kbps, af, gl, ok := scanner.VerifyTransportSlotYouTubeNoAds(pCtx, tun, oc.CountryShort)
+							_ = tun.Close()
+							if ok && af && kbps >= 1500 && lat <= 1800 && (split.IsNoAdsYouTubeCountry(gl) || (gl == "" && split.IsNoAdsYouTubeCountry(oc.CountryShort))) {
+								cc := strings.ToUpper(strings.TrimSpace(oc.CountryShort))
+								if cc == "" && gl != "" {
+									cc = gl
+								}
+								node = &catalog.IndexNode{
+									ID:        oc.Endpoint(),
+									IP:        oc.EntryIP,
+									Port:      oc.Port,
+									Proto:     oc.Proto,
+									CC:        cc,
+									Country:   oc.CountryLong,
+									ISP:       oc.Operator,
+									Tier:      "FAST",
+									PingMs:    lat,
+									SpeedKbps: kbps,
+									AdFreeYT:  true,
+									PKIRef:    catalog.PKIRefVPNGateDefault,
+								}
+							}
+						}
+					}
+				}
+				pCancel()
+				if node == nil {
+					continue
+				}
+				mu.Lock()
+				if len(results) < maxYTAdFree {
+					results = append(results, *node)
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	return results
+}
+
+func mergeAdFreeYouTubeNodes(idx *catalog.SignedIndexV1, ytNodes []catalog.IndexNode, maxYT int) int {
+	if idx == nil || len(ytNodes) == 0 || maxYT <= 0 {
+		return 0
+	}
+	byID := make(map[string]int, len(idx.Nodes))
+	byURI := make(map[string]int, len(idx.Nodes))
+	for i, n := range idx.Nodes {
+		if n.ID != "" {
+			byID[n.ID] = i
+		}
+		if n.URI != "" {
+			byURI[n.URI] = i
+		}
+	}
+	merged := 0
+	for _, yn := range ytNodes {
+		if merged >= maxYT {
+			break
+		}
+		if yn.URI != "" {
+			if pos, ok := byURI[yn.URI]; ok {
+				// Keep existing non-RU CC for general traffic while marking AdFreeYT=true for Shadow #99.
+				idx.Nodes[pos].AdFreeYT = true
+				merged++
+				continue
+			}
+		}
+		if yn.ID != "" {
+			if pos, ok := byID[yn.ID]; ok {
+				idx.Nodes[pos].AdFreeYT = true
+				merged++
+				continue
+			}
+		}
+		idx.Nodes = append(idx.Nodes, yn)
+		if yn.ID != "" {
+			byID[yn.ID] = len(idx.Nodes) - 1
+		}
+		if yn.URI != "" {
+			byURI[yn.URI] = len(idx.Nodes) - 1
+		}
+		merged++
+	}
+	return merged
 }

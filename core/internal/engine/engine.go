@@ -22,6 +22,7 @@ import (
 	"resigate/core/internal/catalog"
 	"resigate/core/internal/downloader"
 	"resigate/core/internal/gateway"
+	"resigate/core/internal/netbridge"
 	"resigate/core/internal/ovpn"
 	"resigate/core/internal/pool"
 	"resigate/core/internal/scanner"
@@ -61,6 +62,7 @@ type Config struct {
 	InSessionRekey         bool `json:"inSessionRekey"`
 	UseFakeIP              bool `json:"useFakeIp"`
 	DPIDirectFastLane      bool `json:"dpiDirectFastLane"`
+	DPIDirectUniversal     bool `json:"dpiDirectUniversal"`
 	SoftEtherSSLVPN        bool `json:"softetherSslVpn"`
 	SoftEtherMultiTCP      int  `json:"softetherMultiTcp"` // 1..8 (default 4)
 	SoftEtherUDPAccel      bool `json:"softetherUdpAccel"` // Native Ethernet-over-UDP v2 (ChaCha20-Poly1305) / v1 fallback
@@ -82,12 +84,22 @@ type Config struct {
 	DpiWssizeHandshake      bool `json:"dpiWssizeHandshake"`      // Shrink TCP recv window during handshake, restore 1 MiB after
 	DpiUdpBlobs             bool `json:"dpiUdpBlobs"`             // Extended STUN/DTLS/QUIC+udplen priming blobs for OpenVPN-UDP
 	NewTspuBypass           bool `json:"newTspuBypass"`           // Unified Track A ("Новый обход ТСПУ": A1-A5 Chameleon-Split)
+	EnableOracleCheck        bool                  `json:"enableOracleCheck"`        // Toggle 5-oracle Exit-IP reputation checks (default true)
 	AutoDetectBlocks         bool                  `json:"autoDetectBlocks"`         // Opt-in 2-step DomainBlockCache (OFF by default, disabled in Global/Multi-Hop)
 	EnableWarpFastLayer      bool                  `json:"enableWarpFastLayer"`      // Cloudflare WARP/MASQUE as secondary FAST lane (never StrictClean/MultiHop)
 	EnableCommunityAutoScan  bool                  `json:"enableCommunityAutoScan"`  // Silent background VLESS/Hysteria2 discovery after pool startup
 	EnableRUWhitelistSources bool                  `json:"enableRuWhitelistSources"` // Include RU mobile whitelist VLESS/HY2 feeds in silent scan
 	WhitelistLadderEnabled   bool                  `json:"whitelistLadderEnabled"`   // Escalate SoftEther/WARP -> WebTunnel/XHTTP -> TURN -> DNSTT when blocked
+	CloudRelayURL            string                `json:"cloudRelayUrl,omitempty"`  // Personal 0-RUB Cloud.ru / Yandex Cloud WS+SSE bridge URL
+	CloudRelaySecret         string                `json:"cloudRelaySecret,omitempty"` // HMAC-SHA256 shared secret for CloudRelay
+	CloudRelayGhostSNIs      []string              `json:"cloudRelayGhostSnis,omitempty"`
+	CloudRelayMonthlyCapGB   int                   `json:"cloudRelayMonthlyCapGb,omitempty"` // BudgetShield monthly quota GB (default 80)
+	WebTunnelURL             string                `json:"webTunnelUrl,omitempty"`   // Fallback WebTunnel URI
+	TurnRelayAddr            string                `json:"turnRelayAddr,omitempty"`  // Lazy StageWebRTC_SFU / TURN address (!LowRAMMode)
+	DNSTTDomain              string                `json:"dnsttDomain,omitempty"`    // Delegated DNS TXT bootstrap domain
+	DNSTTResolver            string                `json:"dnsttResolver,omitempty"`  // DNS resolver host:port (default 8.8.8.8:53)
 	AntiAIPadding            bool                  `json:"antiAiPadding"`            // Pure-Go anti-AI timing/padding defense (OFF by default in speed mode)
+	DualNicBonding           bool                  `json:"dualNicBonding"`           // Parallel Wi-Fi + LTE reserve slot (OFF by default to save cellular data)
 	Filter                   catalog.FilterOptions `json:"filter"`
 	Routing                  split.Config          `json:"routing"`
 }
@@ -135,6 +147,7 @@ func DefaultConfig() Config {
 		DpiWssizeHandshake:      true,
 		DpiUdpBlobs:             true,
 		NewTspuBypass:           true,
+		EnableOracleCheck:        true,
 		AutoDetectBlocks:         false,
 		EnableWarpFastLayer:      true,
 		EnableCommunityAutoScan:  true,
@@ -250,11 +263,12 @@ type Snapshot struct {
 	DPIStrategy     string                   `json:"dpiStrategy,omitempty"`
 	NetworkType     string                   `json:"networkType,omitempty"`
 	DeviceProfile   string                   `json:"deviceProfile,omitempty"`
-	YouTubeStatus   string                   `json:"youtubeStatus,omitempty"` // ""|fast_pool|hunting|ad_free|turbo
+	YouTubeStatus   string                   `json:"youtubeStatus,omitempty"` // ""|fast_pool|hunting|ad_free|turbo|no_adfree_found
 	YouTubeSlot     int                      `json:"youtubeSlot"`
 	YouTubeShadow   bool                     `json:"youtubeShadow,omitempty"`
 	YouTubeExitIP   string                   `json:"youtubeExitIp,omitempty"`
 	YouTubeCountry  string                   `json:"youtubeCountryCode,omitempty"`
+	YouTubeProto    string                   `json:"youtubeProto,omitempty"`
 	YouTubeSpeed     int                         `json:"youtubeSpeedKbps,omitempty"`
 	YouTubeLatency   int                         `json:"youtubeLatencyMs,omitempty"`
 	MultiHopEnabled  bool                        `json:"multiHopEnabled,omitempty"`
@@ -271,10 +285,39 @@ type Snapshot struct {
 	AdblockRulesCount    int                          `json:"adblockRulesCount,omitempty"`
 	SubscriptionStatuses []catalog.SubscriptionStatus `json:"subscriptionStatuses,omitempty"`
 	DownloadState        *downloader.State            `json:"downloadState,omitempty"`
-	Blacklist         []catalog.BlacklistEntry    `json:"blacklist"`
-	Logs            []LogLine                `json:"logs"`
-	UptimeSeconds   int64                    `json:"uptimeSeconds"`
-	LastScanUnix    int64                    `json:"lastScanUnix"`
+	Blacklist              []catalog.BlacklistEntry     `json:"blacklist"`
+	Logs                   []LogLine                    `json:"logs"`
+	UptimeSeconds          int64                        `json:"uptimeSeconds"`
+	LastScanUnix           int64                        `json:"lastScanUnix"`
+	ProbedRevision         uint64                       `json:"probedRevision"`
+	BlockCheckCachedWinner string                       `json:"blockCheckCachedWinner,omitempty"`
+	PrivateDNSBlockedCount uint64                       `json:"privateDnsBlockedCount,omitempty"`
+	DualNICActive          bool                         `json:"dualNicActive,omitempty"`
+	AntiAIActive           bool                         `json:"antiAiActive,omitempty"`
+	PoolInventory          PoolInventory                `json:"poolInventory"`
+}
+
+// ProtoPoolCount summarizes catalog, verified-ready, and currently active slot counts for one protocol family.
+type ProtoPoolCount struct {
+	CatalogTotal int `json:"catalogTotal"`
+	Verified     int `json:"verified"`
+	ActiveSlots  int `json:"activeSlots"`
+}
+
+// PoolInventory exposes per-protocol server availability for the Countries ("Страны") and TV screens.
+type PoolInventory struct {
+	VLESS     ProtoPoolCount `json:"vless"`
+	WARP      ProtoPoolCount `json:"warp"`
+	Hysteria2 ProtoPoolCount `json:"hysteria2"`
+	Standard  ProtoPoolCount `json:"standard"`
+	Extra     ProtoPoolCount `json:"extra"`
+}
+
+// ProbedNodesDelta transfers probed catalog nodes only when revision changed since last UI fetch.
+type ProbedNodesDelta struct {
+	Changed        bool                 `json:"changed"`
+	ProbedRevision uint64               `json:"probedRevision"`
+	ProbedNodes    []scanner.ProbedNode `json:"probedNodes,omitempty"`
 }
 
 // NotificationSummary is a compact (~250-byte) status payload for background Android notification updates,
@@ -298,16 +341,16 @@ type NotificationSummary struct {
 
 func minHealthyShadowKbps(deviceProfile string) int {
 	if strings.EqualFold(strings.TrimSpace(deviceProfile), "tv") {
-		return 4500
+		return 2500
 	}
-	return 2200
+	return 1500
 }
 
 func shadowCacheHardFloorKbps(deviceProfile string) int {
 	if strings.EqualFold(strings.TrimSpace(deviceProfile), "tv") {
-		return 2500
+		return 1200
 	}
-	return 1400
+	return 800
 }
 
 func shouldAcceptCachedShadowKbps(deviceProfile string, liveKbps, bestMainSpeedKbps int) bool {
@@ -324,6 +367,30 @@ func shouldAcceptCachedShadowKbps(deviceProfile string, liveKbps, bestMainSpeedK
 
 // shadowHealCooldownSec applies true exponential backoff after consecutive empty YouTube hunts
 // (up to 45 min on repeated misses) so neither phones nor low-RAM TVs burn CPU/battery every 10 minutes.
+func youtubeHuntMinIntervalSec(lowRam bool, failStreak int32) int64 {
+	if failStreak <= 0 {
+		return 45
+	}
+	if lowRam {
+		switch {
+		case failStreak == 1:
+			return 240
+		case failStreak == 2:
+			return 600
+		default:
+			return 900
+		}
+	}
+	switch {
+	case failStreak == 1:
+		return 180
+	case failStreak == 2:
+		return 360
+	default:
+		return 600
+	}
+}
+
 func shadowHealCooldownSec(lowRam bool, failStreak int32) int64 {
 	if lowRam {
 		switch {
@@ -415,14 +482,20 @@ type Engine struct {
 	screenOn        bool
 	deviceOnline    atomic.Bool
 
-	ytHunting           atomic.Bool
-	ytTriggeredByUser   atomic.Bool
-	ytLastHunt          atomic.Int64
-	ytHuntFailStreak    atomic.Int32
-	ytHuntCancel        context.CancelFunc
+	ytHunting             atomic.Bool
+	ytTriggeredByUser     atomic.Bool
+	ytLastHunt            atomic.Int64
+	ytHuntFailStreak      atomic.Int32
+	ytHuntCancel          context.CancelFunc
+	ytLastGeoReverifyUnix atomic.Int64
+	ytReverifying         atomic.Bool
+	ytWarpProbeLastUnix   atomic.Int64
+	ytWarpProbing         atomic.Bool
 	lastZeroRecover     atomic.Int64
 	lastQualityHealUnix atomic.Int64
 	lastWakeupMs        atomic.Int64
+	screenOffUnix       atomic.Int64
+	deepWakeFlag        atomic.Bool
 	pendingRefresh      atomic.Bool
 	powerWakeCh         chan struct{}
 
@@ -449,9 +522,15 @@ type Engine struct {
 	gateway     *gateway.Gateway
 	tun         *tunbridge.Bridge
 
-	whitelistStage    atomic.Value
-	ladder            *transport.WhitelistLadder
-	antiAI            *transport.AntiAIPaddingMachine
+	whitelistStage         atomic.Value
+	ladder                 *transport.WhitelistLadder
+	ladderAutoPromoting    atomic.Bool
+	antiAI                 *transport.AntiAIPaddingMachine
+	antiAiCompatSlots      atomic.Int32
+	networkFingerprint     string
+	blockCheckCachedWinner atomic.Value
+	dualNicActive          atomic.Bool
+	probedRevision         atomic.Uint64
 	modularOnceMu       sync.Mutex
 	bootstrappedURIs    string
 	bootstrappedWGConfs string
@@ -460,12 +539,22 @@ type Engine struct {
 	warpFailedEndpoints []string
 	warpRegenStreak     atomic.Int32
 	warpLastRegenUnix   atomic.Int64
-	communityMu        sync.RWMutex
-	communityCancel    context.CancelFunc
-	communityRunning   atomic.Bool
-	communityAlive     atomic.Int32
-	subStatuses        []catalog.SubscriptionStatus
-	indexCommunityURIs []catalog.ProxyCandidate
+	communityMu         sync.RWMutex
+	communityCancel     context.CancelFunc
+	communityRunning    atomic.Bool
+	cloudCommRunning    atomic.Bool
+	communityAlive      atomic.Int32
+	communityFeedCursor atomic.Uint32
+	subStatuses          []catalog.SubscriptionStatus
+	indexCommunityURIs   []catalog.ProxyCandidate
+	indexShadowYTOvpn    []catalog.Candidate
+	indexShadowYTProxies []catalog.ProxyCandidate
+	shadowFeedProxyURIs  []catalog.ProxyCandidate
+	indexWarpEndpoints   []string
+	rawCommVLESS        atomic.Int32
+	rawCommHY2          atomic.Int32
+	rawCommExtra        atomic.Int32
+	rawCatalogStandard  atomic.Int32
 
 	probedNodes       []scanner.ProbedNode
 	probedNodesUI     []scanner.ProbedNode
@@ -486,6 +575,31 @@ type Engine struct {
 	explorerCancel context.CancelFunc
 	scanGen        uint64
 	scanStartedAt  time.Time
+
+	stopRequested atomic.Bool
+	startAbortMu  sync.Mutex
+	startAbortFn  context.CancelFunc
+}
+
+// RequestStopFast immediately marks stopping and cancels any in-flight Start() HTTP fetch
+// without waiting on globalMu or e.mu so Stop() completes in milliseconds.
+func (e *Engine) RequestStopFast() {
+	e.stopRequested.Store(true)
+	e.startAbortMu.Lock()
+	abortFn := e.startAbortFn
+	e.startAbortFn = nil
+	e.startAbortMu.Unlock()
+	if abortFn != nil {
+		abortFn()
+	}
+}
+
+// IsRunning reports whether the engine is currently active (lock-free safe check via RLock).
+func (e *Engine) IsRunning() bool {
+	e.mu.RLock()
+	r := e.running
+	e.mu.RUnlock()
+	return r
 }
 
 // New creates a new unstarted Engine.
@@ -515,6 +629,7 @@ func (e *Engine) setProbedNodesLocked(nodes []scanner.ProbedNode) {
 	e.probedNodes = nodes
 	e.probedCount = len(nodes)
 	e.goldCount, e.silverCount, e.fastCount = countTiers(nodes)
+	e.probedRevision.Add(1)
 	if len(nodes) == 0 {
 		e.probedNodesUI = nil
 		e.probedNodesUIHead = nil
@@ -552,8 +667,26 @@ func (e *Engine) addLog(level, component, msg string) {
 // unified gateway, auto-heal, and launches streaming fast-connect discovery.
 func (e *Engine) Start(cfg Config) error {
 	initAndroidDNS()
+	e.stopRequested.Store(false)
+	startCtx, startCancel := context.WithCancel(context.Background())
+	e.startAbortMu.Lock()
+	if e.startAbortFn != nil {
+		e.startAbortFn()
+	}
+	e.startAbortFn = startCancel
+	e.startAbortMu.Unlock()
+	defer func() {
+		startCancel()
+		e.startAbortMu.Lock()
+		e.startAbortFn = nil
+		e.startAbortMu.Unlock()
+	}()
 
 	e.mu.Lock()
+	if e.stopRequested.Load() || startCtx.Err() != nil {
+		e.mu.Unlock()
+		return errors.New("start cancelled")
+	}
 	if e.running {
 		e.mu.Unlock()
 		return e.UpdateConfig(cfg)
@@ -673,7 +806,11 @@ func (e *Engine) Start(cfg Config) error {
 	p.SetFeatureFlags(cfg.LiveSpeedEWMA, cfg.PreferUDPForVoiceGames, cfg.DeadPeerDetection)
 	p.SetPrivacyFlags(cfg.MultiHop, cfg.StrictMultiHop, cfg.StrictGoldExitOnly)
 	gw.SetFeatureFlags(cfg.EarlyByteFailover, cfg.DPIDirectFastLane, cfg.DirectDNSServer)
+	gateway.SetDPIDirectUniversalEnabled(cfg.DPIDirectUniversal && !cfg.MultiHop && cfg.Routing.Mode != split.ModeGlobal)
 	gw.SetSanitizeProxyHeaders(cfg.SanitizeProxyHeaders)
+	dualActive := cfg.DualNicBonding && !cfg.LowRAMMode && effProf == "wifi" && netbridge.HasSocketBinder()
+	p.SetDualNicEnabled(dualActive)
+	e.SetDualNICActive(dualActive)
 
 	bindHost := "127.0.0.1"
 	if cfg.AllowLANShare {
@@ -733,58 +870,73 @@ func (e *Engine) Start(cfg Config) error {
 		e.mu.Unlock()
 	}
 
-	// Warm fast-connect: race top cached / Ed25519-signed index endpoints concurrently so Slot 0 comes up in <1.5s,
-	// immediately prewarming Telegram/YouTube/Android DNS paths while live discovery runs!
+	// Warm fast-connect: race top cached endpoints immediately (<150ms Start return, zero blocking HTTP on globalMu!).
 	cachedNodes := e.loadWarmNodes(cfg)
-	if idxNodes := e.loadSignedIndexNodes(cfg); len(idxNodes) > 0 {
-		seenEP := make(map[string]struct{}, len(cachedNodes)+len(idxNodes))
-		for _, n := range cachedNodes {
-			seenEP[n.Candidate.Endpoint()] = struct{}{}
-		}
-		for _, n := range idxNodes {
-			if _, dup := seenEP[n.Candidate.Endpoint()]; !dup {
-				seenEP[n.Candidate.Endpoint()] = struct{}{}
-				cachedNodes = append(cachedNodes, n)
-			}
-		}
-	}
-	if len(cachedNodes) > 0 {
+	// Also restore verified non-OVPN nodes (VLESS/Trojan/HY2/WARP) into probedNodes so UI never resets to 0 on restart.
+	restoredModular := e.loadWarmModularNodes(cfg)
+	if len(cachedNodes) > 0 || len(restoredModular) > 0 {
+		combined := make([]scanner.ProbedNode, 0, len(cachedNodes)+len(restoredModular))
+		combined = append(combined, cachedNodes...)
+		combined = append(combined, restoredModular...)
 		if speedPriority {
 			sortWarmNodesForSpeedPriority(cachedNodes)
 		}
 		e.mu.Lock()
-		e.setProbedNodesLocked(cachedNodes)
-		e.connectionStage = "connecting_slot"
-		e.statusText = fmt.Sprintf("Быстрый старт: подключаем проверенный кэш (%d узлов)...", len(cachedNodes))
-		e.userHint = "Параллельный старт проверенных узлов для мгновенного запуска мессенджеров и видео."
+		e.setProbedNodesLocked(combined)
+		if len(cachedNodes) > 0 {
+			e.connectionStage = "connecting_slot"
+			e.statusText = fmt.Sprintf("Быстрый старт: подключаем проверенный кэш (%d узлов)...", len(cachedNodes))
+			e.userHint = "Параллельный старт проверенных узлов для мгновенного запуска мессенджеров и видео."
+		}
 		e.mu.Unlock()
-		e.addLog("INFO", "engine", fmt.Sprintf("Загружено %d свежих узлов из кэша — параллельная гонка быстрого старта", len(cachedNodes)))
-		raceCount := 12
-		raceConc := 8
-		if effProf == "cellular" && cfg.NewTspuBypass {
-			// Track A5: avoid simultaneous mobile CGNAT SYN shock by racing top 6 warm endpoints at 4 concurrency.
-			raceCount = 6
-			raceConc = 4
+		if len(cachedNodes) > 0 {
+			e.addLog("INFO", "engine", fmt.Sprintf("Загружено %d свежих узлов из кэша (+%d VLESS/HY2/Trojan/WARP) — гонка быстрого старта", len(cachedNodes), len(restoredModular)))
+			raceCount := 12
+			raceConc := 8
+			if effProf == "cellular" && cfg.NewTspuBypass {
+				raceCount = 8
+				raceConc = 6
+			}
+			if len(cachedNodes) < raceCount {
+				raceCount = len(cachedNodes)
+			}
+			p.SeedCandidates(cachedNodes)
+			p.RaceWarmCandidates(cachedNodes[:raceCount], raceConc, e.warmCriticalPaths)
 		}
-		if len(cachedNodes) < raceCount {
-			raceCount = len(cachedNodes)
-		}
-		p.SeedCandidates(cachedNodes)
-		p.RaceWarmCandidates(cachedNodes[:raceCount], raceConc, e.warmCriticalPaths)
 	}
 	e.ladder.SetEnabled(cfg.WhitelistLadderEnabled)
 	e.ladder.ResetNormal()
 	e.SetWhitelistStage("normal")
 	e.antiAI.SetEnabled(cfg.AntiAIPadding && !cfg.LowRAMMode)
-	e.launchNetProbeAsync(ctx, cfg, startNetType, cachedNodes, true)
-	go e.bootstrapModularTransports(ctx, cfg)
-	go e.startSilentCommunityScanner(ctx, cfg, false)
-	go e.initDynamicAdblockAsync(ctx, cfg)
+	e.ApplyCachedBlockCheckForNetwork()
 
-	if effProf == "cellular" && cfg.NewTspuBypass && len(cachedNodes) > 0 {
-		// Give warm LTE endpoints a brief head-start before launching the catalog TCP sweep.
+	// Phased Startup (eliminates 7-subsystem storm & LMK kills on Low-RAM TV / CGNAT):
+	//   Phase 0 (T+0s): core VPNGate warm race + TriggerScan + lightweight NetProbe.
+	//   Phase 1 (wait until healthy >= 1 or 8s, then staggered):
+	//     - T+2s: async signed cloud index load (non-blocking)
+	//     - T+6s: dynamic adblock + fastBootstrapCloudCommunity (serialized)
+	//     - T+10s: bootstrapModularTransports (custom URIs/WG + WARP)
+	//     - T+14s: YouTube ideal-country shadow + silent community scan (after fast boost completes)
+	e.launchNetProbeAsync(ctx, cfg, startNetType, cachedNodes, true)
+	go func() {
+		idxNodes := e.loadSignedIndexNodesWithCtx(ctx, cfg, nil, 2500*time.Millisecond)
+		if ctx.Err() != nil || e.stopRequested.Load() {
+			return
+		}
+		if len(idxNodes) > 0 {
+			p.SeedCandidates(idxNodes)
+			e.mu.Lock()
+			e.setProbedNodesLocked(mergeProbedNodes(e.probedNodes, idxNodes))
+			e.mu.Unlock()
+			if _, _, h, _, _, _ := p.Snapshot(); h == 0 {
+				p.RaceWarmCandidates(idxNodes[:min(len(idxNodes), 8)], 6, e.warmCriticalPaths)
+			}
+		}
+	}()
+
+	if len(cachedNodes) > 0 {
 		go func() {
-			tm := time.NewTimer(1200 * time.Millisecond)
+			tm := time.NewTimer(800 * time.Millisecond)
 			defer tm.Stop()
 			select {
 			case <-ctx.Done():
@@ -796,10 +948,79 @@ func (e *Engine) Start(cfg Config) error {
 	} else {
 		go e.TriggerScan()
 	}
+
+	go e.runPhasedBackgroundSubsystems(ctx, cfg, p)
+	return nil
+}
+
+func (e *Engine) runPhasedBackgroundSubsystems(ctx context.Context, cfg Config, p *pool.Pool) {
+	// Wait up to 8s for primary pool slot #1 to come online before launching heavy secondary work.
+	waitPool := func(maxWait time.Duration) {
+		dl := time.Now().Add(maxWait)
+		for ctx.Err() == nil && time.Now().Before(dl) {
+			if p != nil {
+				if _, _, h, _, _, _ := p.Snapshot(); h >= 1 {
+					return
+				}
+			}
+			tm := time.NewTimer(400 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				tm.Stop()
+				return
+			case <-tm.C:
+			}
+		}
+	}
+	sleepCtx := func(d time.Duration) bool {
+		tm := time.NewTimer(d)
+		defer tm.Stop()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-tm.C:
+			return true
+		}
+	}
+
+	waitPool(8 * time.Second)
 	if cfg.Routing.ProxyStreaming && cfg.Routing.YouTubeNoAds {
+		// Pre-warm Shadow YouTube immediately after first pool slot comes up (T+3-5s instead of T+26-32s).
 		go e.warmShadowYouTubeDelayed(ctx)
 	}
-	return nil
+	if !sleepCtx(6 * time.Second) {
+		return
+	}
+	if cfg.Routing.BlockAds {
+		go e.initDynamicAdblockAsync(ctx, cfg)
+	}
+	if cfg.EnableCommunityAutoScan {
+		go e.fastBootstrapCloudCommunity(ctx, cfg)
+	}
+
+	if !sleepCtx(4 * time.Second) {
+		return
+	}
+	// Stagger modular transports (custom URIs/WG + WARP) after Phase 2 TCP sweep finishes.
+	for i := 0; i < 20 && e.isPhase2Scanning(); i++ {
+		if !sleepCtx(500 * time.Millisecond) {
+			return
+		}
+	}
+	go e.bootstrapModularTransports(ctx, cfg)
+
+	if !sleepCtx(4 * time.Second) {
+		return
+	}
+	if cfg.EnableCommunityAutoScan {
+		// Wait for fast bootstrap to finish before launching the wider silent sweep.
+		for i := 0; i < 60 && e.cloudCommRunning.Load(); i++ {
+			if !sleepCtx(500 * time.Millisecond) {
+				return
+			}
+		}
+		go e.startSilentCommunityScanner(ctx, cfg, false)
+	}
 }
 
 // AttachTun binds an Android VpnService TUN file descriptor to the live engine without
@@ -980,6 +1201,12 @@ func (e *Engine) UpdateConfig(cfg Config) error {
 			e.addLog("INFO", "youtube", "Режим YouTube → Без рекламы (поиск лучшего сервера без рекламы)")
 			go e.ForceYouTubeHunt()
 		} else {
+			e.mu.Lock()
+			if e.ytHuntCancel != nil {
+				e.ytHuntCancel()
+				e.ytHuntCancel = nil
+			}
+			e.mu.Unlock()
 			if p != nil {
 				p.ClearShadowYouTube()
 				p.ResetYouTubePin(false)
@@ -1002,6 +1229,7 @@ func (e *Engine) UpdateConfig(cfg Config) error {
 	}
 	if e.antiAI != nil {
 		e.antiAI.SetEnabled(cfg.AntiAIPadding && !cfg.LowRAMMode)
+	e.ApplyCachedBlockCheckForNetwork()
 	}
 	if e.blockCache != nil {
 		e.blockCache.SetEnabled(effectiveAutoDetectBlocks(cfg))
@@ -1035,7 +1263,13 @@ func (e *Engine) UpdateConfig(cfg Config) error {
 		gw.SetLoadBalanceMode(cfg.Routing.LoadBalanceMode)
 		gw.SetNetworkProfile(effProf)
 		gw.SetFeatureFlags(cfg.EarlyByteFailover, cfg.DPIDirectFastLane, cfg.DirectDNSServer)
+		gateway.SetDPIDirectUniversalEnabled(cfg.DPIDirectUniversal && !cfg.MultiHop && cfg.Routing.Mode != split.ModeGlobal)
 		gw.SetSanitizeProxyHeaders(cfg.SanitizeProxyHeaders)
+		dualActive := cfg.DualNicBonding && !cfg.LowRAMMode && effProf == "wifi" && netbridge.HasSocketBinder()
+		if p != nil {
+			p.SetDualNicEnabled(dualActive)
+		}
+		e.SetDualNICActive(dualActive)
 		if running && (prevLAN != cfg.AllowLANShare || prevPort != cfg.GatewayPort) {
 			bindHost := "127.0.0.1"
 			if cfg.AllowLANShare {
@@ -1154,7 +1388,11 @@ func (e *Engine) TriggerScan() {
 	p := e.pool
 	curDPI := e.dpiStrategy
 	effProf := e.deviceProfile
-	scanCtx, scanCancel := context.WithTimeout(e.ctx, 95*time.Second)
+	scanTimeout := 95 * time.Second
+	if effProf == "cellular" {
+		scanTimeout = 110 * time.Second
+	}
+	scanCtx, scanCancel := context.WithTimeout(e.ctx, scanTimeout)
 	e.scanCancel = scanCancel
 	e.mu.Unlock()
 
@@ -1184,11 +1422,11 @@ func (e *Engine) TriggerScan() {
 		probeTimeout = 13 * time.Second
 		kaInterval = 4500 * time.Millisecond
 		if cfg.NewTspuBypass {
-			// Track A5: polite LTE token-bucket SYN pacer + /16 subnet interleaving + warm endpoint head-start.
-			tcpWorkers = 12
-			probeWorkers = 6
-			synPacingPerSec = 6
-			synPacingBurst = 6
+			// Track A5 (tuned): polite LTE token-bucket SYN pacer fast enough to raise TUN in seconds.
+			tcpWorkers = 24
+			probeWorkers = 8
+			synPacingPerSec = 24
+			synPacingBurst = 24
 			interleaveSubnets = true
 			warmList := e.loadWarmNodes(cfg)
 			if len(warmList) > 0 {
@@ -1236,6 +1474,7 @@ func (e *Engine) TriggerScan() {
 		KeepaliveInterval:  kaInterval,
 		PreferNoAdsYouTube: cfg.Routing.YouTubeNoAds,
 		AllowFastTier:      cfg.Routing.SmartTierRouting,
+		SkipOracles:        !cfg.EnableOracleCheck,
 		SYNPacingPerSec:    synPacingPerSec,
 		SYNPacingBurst:     synPacingBurst,
 		InterleaveSubnets:  interleaveSubnets,
@@ -1260,7 +1499,9 @@ func (e *Engine) TriggerScan() {
 			if rel != nil && node.Reputation.Tier != "REJECTED" {
 				rel.RecordWithDPI(node.Candidate.Endpoint(), node.ExitIP, true, node.TargetPingMs, node.SpeedKbps, node.DPIStrategy)
 			}
-			e.recordLiveProbedNode(cfg, node)
+			if !strings.EqualFold(node.ExitCountryCC, "RU") {
+				e.recordLiveProbedNode(cfg, node)
+			}
 			if p != nil {
 				var slotTun transport.TransportSlot
 				if liveTun != nil {
@@ -1543,13 +1784,13 @@ func (e *Engine) startBackgroundCountryExplorer(cfg Config, remaining []catalog.
 					curCfg := e.cfg
 					allowFast := curCfg.Routing.SmartTierRouting
 					e.mu.RUnlock()
-					if !stillRunning || !screenOn || !e.deviceOnline.Load() {
+					if !stillRunning || !screenOn || !e.deviceOnline.Load() || e.communityRunning.Load() {
 						return
 					}
 					pCtx, pCancel := context.WithTimeout(expCtx, 13*time.Second)
-					node, tun, err := scanner.ProbeSingleCandidate(
+					node, tun, err := scanner.ProbeSingleCandidateWithOptions(
 						pCtx, cand, curCfg.TargetProbeURL, curDPI, ka, dnsAddrs,
-						directHTTP, bl, oracleCache, &cacheMu, &oracleViaTun,
+						directHTTP, bl, oracleCache, &cacheMu, &oracleViaTun, !curCfg.EnableOracleCheck,
 					)
 					pCancel()
 					if err != nil || node == nil {
@@ -1620,11 +1861,12 @@ func mergeProbedNodes(existing, incoming []scanner.ProbedNode) []scanner.ProbedN
 		}
 		return out[i].TargetPingMs < out[j].TargetPingMs
 	})
-	return capNodesCountryFair(out, 240, 3)
+	return capNodesCountryFair(out, 400, 4)
 }
 
-// capNodesCountryFair caps a sorted node list while guaranteeing up to minPerCountry best nodes
-// per distinct country so high-volume JP/KR relays never evict rare European/worldwide regions.
+// capNodesCountryFair caps a sorted node list while reserving protocol diversity (so FAST community
+// VLESS/Hysteria2/WARP/Trojan and custom nodes are never evicted by bulk OpenVPN relays) and guaranteeing
+// up to minPerCountry best nodes per distinct country.
 func capNodesCountryFair(sorted []scanner.ProbedNode, maxTotal, minPerCountry int) []scanner.ProbedNode {
 	if len(sorted) <= maxTotal {
 		return sorted
@@ -1632,9 +1874,49 @@ func capNodesCountryFair(sorted []scanner.ProbedNode, maxTotal, minPerCountry in
 	picked := make([]bool, len(sorted))
 	out := make([]scanner.ProbedNode, 0, maxTotal)
 	perCC := make(map[string]int, 32)
+	protoPicked := map[string]int{}
+
+	// Pass 1: Reserve custom, WARP, and capped quotas of VLESS / Hysteria2 / Extra (Trojan/Relay)
+	// so Tier="FAST" community nodes survive even when 250+ GOLD/SILVER OpenVPN nodes exist.
+	vlessCap, hy2Cap, extraCap := 80, 60, 40
+	if maxTotal < 250 {
+		vlessCap, hy2Cap, extraCap = maxTotal/5, maxTotal/6, maxTotal/8
+	}
 	for i, n := range sorted {
 		if len(out) >= maxTotal {
 			break
+		}
+		bucket := scanner.ClassifyProtocolBucket(n.Candidate.Proto, "", n.Candidate.Source)
+		keep := false
+		switch {
+		case n.Candidate.IsCustom || bucket == "warp":
+			keep = true
+		case bucket == "vless" && protoPicked["vless"] < vlessCap:
+			keep = true
+		case bucket == "hysteria2" && protoPicked["hysteria2"] < hy2Cap:
+			keep = true
+		case bucket == "extra" && protoPicked["extra"] < extraCap:
+			keep = true
+		}
+		if keep {
+			picked[i] = true
+			protoPicked[bucket]++
+			cc := strings.ToUpper(strings.TrimSpace(n.ExitCountryCC))
+			if cc == "" {
+				cc = strings.ToUpper(strings.TrimSpace(n.Candidate.CountryShort))
+			}
+			perCC[cc]++
+			out = append(out, n)
+		}
+	}
+
+	// Pass 2: Guarantee up to minPerCountry best nodes per distinct country.
+	for i, n := range sorted {
+		if len(out) >= maxTotal {
+			break
+		}
+		if picked[i] {
+			continue
 		}
 		cc := strings.ToUpper(strings.TrimSpace(n.ExitCountryCC))
 		if cc == "" {
@@ -1646,6 +1928,8 @@ func capNodesCountryFair(sorted []scanner.ProbedNode, maxTotal, minPerCountry in
 			out = append(out, n)
 		}
 	}
+
+	// Pass 3: Fill remaining budget in sorted quality order.
 	for i, n := range sorted {
 		if len(out) >= maxTotal {
 			break
@@ -1706,7 +1990,8 @@ func (e *Engine) saveWarmNodes(cfg Config, nodes []scanner.ProbedNode) {
 		if n.Reputation.Tier == "REJECTED" || n.ExitIP == "" {
 			continue
 		}
-		if len(n.Candidate.OVPNRaw) == 0 && strings.TrimSpace(n.Candidate.OVPNBase64) == "" {
+		if len(n.Candidate.OVPNRaw) == 0 && strings.TrimSpace(n.Candidate.OVPNBase64) == "" &&
+			strings.TrimSpace(n.Candidate.ProxyURI) == "" && !isWarpSource(n.Candidate.Source) {
 			continue
 		}
 		if _, dup := seenExit[n.ExitIP]; dup {
@@ -1749,8 +2034,31 @@ func (e *Engine) saveWarmNodes(cfg Config, nodes []scanner.ProbedNode) {
 }
 
 func (e *Engine) loadSignedIndexNodes(cfg Config) []scanner.ProbedNode {
+	return e.loadSignedIndexNodesWithCtx(context.Background(), cfg, nil, 2600*time.Millisecond)
+}
+
+func (e *Engine) loadSignedIndexNodesWithDialer(
+	cfg Config,
+	dialFn func(context.Context, string, string) (net.Conn, error),
+	timeout time.Duration,
+) []scanner.ProbedNode {
+	return e.loadSignedIndexNodesWithCtx(context.Background(), cfg, dialFn, timeout)
+}
+
+func (e *Engine) loadSignedIndexNodesWithCtx(
+	parentCtx context.Context,
+	cfg Config,
+	dialFn func(context.Context, string, string) (net.Conn, error),
+	timeout time.Duration,
+) []scanner.ProbedNode {
 	if cfg.Filter.IndexPath == "" && len(cfg.Filter.IndexURLs) == 0 && cfg.DataDir == "" {
 		return nil
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = 3 * time.Second
 	}
 	e.mu.RLock()
 	bl := e.blacklist
@@ -1760,19 +2068,58 @@ func (e *Engine) loadSignedIndexNodes(cfg Config) []scanner.ProbedNode {
 	if cfg.DataDir != "" {
 		cachePath = filepath.Join(cfg.DataDir, "cloud_index_v1.json.gz")
 	}
-	idxCtx, cancel := context.WithTimeout(context.Background(), 2200*time.Millisecond)
-	idx, src, err := catalog.LoadSignedIndex(idxCtx, cfg.Filter, cachePath)
+	idxCtx, cancel := context.WithTimeout(parentCtx, timeout)
+	idx, src, err := catalog.LoadSignedIndexWithDialer(idxCtx, cfg.Filter, cachePath, dialFn)
 	cancel()
 	if err != nil || idx == nil {
+		if err != nil {
+			via := "напрямую"
+			if dialFn != nil {
+				via = "через VPN-пул"
+			}
+			e.addLog("INFO", "catalog", fmt.Sprintf("Облачный индекс недоступен %s: %v", via, err))
+		}
 		return nil
 	}
-	if commFromIdx := extractIndexCommunityCandidates(idx); len(commFromIdx) > 0 {
-		e.mu.Lock()
+	commFromIdx := extractIndexCommunityCandidates(idx, cfg.Filter.ExcludedCountries)
+	shadowOVPNFromIdx, shadowProxiesFromIdx := extractIndexShadowYouTubeCandidates(idx, bl)
+	e.mu.Lock()
+	if len(commFromIdx) > 0 {
 		e.indexCommunityURIs = commFromIdx
-		e.mu.Unlock()
+	}
+	if len(shadowOVPNFromIdx) > 0 {
+		e.indexShadowYTOvpn = shadowOVPNFromIdx
+	}
+	if len(shadowProxiesFromIdx) > 0 {
+		e.indexShadowYTProxies = shadowProxiesFromIdx
+	}
+	if len(idx.WarpEndpoints) > 0 {
+		e.indexWarpEndpoints = append([]string(nil), idx.WarpEndpoints...)
+	}
+	e.mu.Unlock()
+	if len(shadowOVPNFromIdx) > 0 || len(shadowProxiesFromIdx) > 0 {
+		e.addLog("INFO", "catalog", fmt.Sprintf("Индекс без рекламы YouTube: %d OpenVPN + %d VLESS/HY2/Trojan (изолировано только для Shadow #99)",
+			len(shadowOVPNFromIdx), len(shadowProxiesFromIdx)))
+	}
+	if idx.CatalogSummary != nil {
+		if idx.CatalogSummary.RawVLESS > int(e.rawCommVLESS.Load()) {
+			e.rawCommVLESS.Store(int32(idx.CatalogSummary.RawVLESS))
+		}
+		if idx.CatalogSummary.RawHysteria2 > int(e.rawCommHY2.Load()) {
+			e.rawCommHY2.Store(int32(idx.CatalogSummary.RawHysteria2))
+		}
+		if idx.CatalogSummary.RawTrojan > int(e.rawCommExtra.Load()) {
+			e.rawCommExtra.Store(int32(idx.CatalogSummary.RawTrojan))
+		}
+		if idx.CatalogSummary.RawStandard > int(e.rawCatalogStandard.Load()) {
+			e.rawCatalogStandard.Store(int32(idx.CatalogSummary.RawStandard))
+		}
 	}
 	cands := catalog.CandidatesFromIndex(idx, cfg.Filter, bl)
 	if len(cands) == 0 {
+		if len(commFromIdx) > 0 {
+			e.addLog("INFO", "catalog", fmt.Sprintf("Подписанный Ed25519-индекс (%s): загружено 0 OpenVPN + %d VLESS/HY2 узлов (РФ-пакетов: %d)", src, len(commFromIdx), len(idx.RUBypassPackages)))
+		}
 		return nil
 	}
 	candByID := make(map[string]catalog.Candidate, len(cands))
@@ -1812,8 +2159,8 @@ func (e *Engine) loadSignedIndexNodes(cfg Config) []scanner.ProbedNode {
 			ProbedAt: time.Unix(idx.GeneratedAtUnix, 0),
 		})
 	}
-	if len(out) > 0 {
-		e.addLog("INFO", "catalog", fmt.Sprintf("Подписанный Ed25519-индекс (%s): загружено %d узлов (РФ-пакетов: %d)", src, len(out), len(idx.RUBypassPackages)))
+	if len(out) > 0 || len(commFromIdx) > 0 {
+		e.addLog("INFO", "catalog", fmt.Sprintf("Подписанный Ed25519-индекс (%s): загружено %d OpenVPN + %d VLESS/HY2 узлов (РФ-пакетов: %d)", src, len(out), len(commFromIdx), len(idx.RUBypassPackages)))
 	}
 	return out
 }
@@ -1830,6 +2177,54 @@ func strconvItoaSafe(v int) string {
 		v /= 10
 	}
 	return string(buf[i:])
+}
+
+func isWarpSource(src string) bool {
+	s := strings.ToLower(strings.TrimSpace(src))
+	return s == "warp_awg" || s == "warp_masque"
+}
+
+func (e *Engine) loadWarmModularNodes(cfg Config) []scanner.ProbedNode {
+	if cfg.DataDir == "" {
+		return nil
+	}
+	e.mu.RLock()
+	netType := e.networkType
+	bl := e.blacklist
+	e.mu.RUnlock()
+	var raw []byte
+	var err error
+	if netType == "wifi" || netType == "cellular" {
+		raw, err = os.ReadFile(filepath.Join(cfg.DataDir, "nodes_cache_"+netType+".json"))
+	}
+	if err != nil || len(raw) == 0 {
+		raw, err = os.ReadFile(filepath.Join(cfg.DataDir, "nodes_cache.json"))
+	}
+	if err != nil {
+		return nil
+	}
+	var cached []scanner.ProbedNode
+	if err := json.Unmarshal(raw, &cached); err != nil {
+		return nil
+	}
+	const modularTTL = 24 * time.Hour
+	out := make([]scanner.ProbedNode, 0, 16)
+	for _, n := range cached {
+		if n.Reputation.Tier == "REJECTED" {
+			continue
+		}
+		if strings.TrimSpace(n.Candidate.ProxyURI) == "" && !isWarpSource(n.Candidate.Source) {
+			continue
+		}
+		if !n.ProbedAt.IsZero() && time.Since(n.ProbedAt) > modularTTL {
+			continue
+		}
+		if bl != nil && (bl.Contains(n.ExitIP) || bl.Contains(n.Candidate.EntryIP)) {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
 }
 
 func (e *Engine) loadWarmNodes(cfg Config) []scanner.ProbedNode {
@@ -2043,7 +2438,13 @@ func (e *Engine) SetPowerState(profile string, screenOn bool) {
 	if screenOn && e.pendingRefresh.Swap(false) && e.deviceOnline.Load() {
 		go e.TriggerScan()
 	}
+	if prevScreen && !screenOn {
+		e.screenOffUnix.Store(time.Now().Unix())
+	}
 	if !prevScreen && screenOn {
+		if offAt := e.screenOffUnix.Swap(0); offAt > 0 && time.Now().Unix()-offAt >= 600 {
+			e.deepWakeFlag.Store(true)
+		}
 		e.NotifyWakeup()
 	}
 }
@@ -2096,6 +2497,7 @@ func (e *Engine) maybeHealDegradedPool(trigger string) {
 	scanning := e.scanning
 	p := e.pool
 	cfg := e.cfg
+	devProf := e.deviceProfile
 	startedAt := e.startedAt
 	lastScan := e.lastScanAt
 	e.mu.RUnlock()
@@ -2113,9 +2515,11 @@ func (e *Engine) maybeHealDegradedPool(trigger string) {
 	if !degraded {
 		return
 	}
-	cooldownSec := int64(300)
+	cooldownSec := int64(180)
 	if cfg.LowRAMMode {
-		cooldownSec = 600
+		cooldownSec = 480
+	} else if devProf == "cellular" {
+		cooldownSec = 120
 	}
 	now := time.Now().Unix()
 	prev := e.lastQualityHealUnix.Load()
@@ -2153,26 +2557,46 @@ func (e *Engine) maybeHealDegradedPool(trigger string) {
 func (e *Engine) NotifyWakeup() {
 	nowMs := time.Now().UnixMilli()
 	prevMs := e.lastWakeupMs.Load()
-	if nowMs-prevMs < 2000 || !e.lastWakeupMs.CompareAndSwap(prevMs, nowMs) {
-		return
+	if !e.deepWakeFlag.Load() {
+		if nowMs-prevMs < 2000 || !e.lastWakeupMs.CompareAndSwap(prevMs, nowMs) {
+			return
+		}
+	} else {
+		e.lastWakeupMs.Store(nowMs)
 	}
 	e.mu.RLock()
 	running := e.running
 	p := e.pool
 	tb := e.tun
+	gw := e.gateway
 	cfg := e.cfg
 	e.mu.RUnlock()
 	if !running || p == nil {
 		return
 	}
-	e.addLog("INFO", "engine", "Пробуждение экрана — проверка и быстрое восстановление сокетов после сна")
+	isDeepSleep := e.deepWakeFlag.Swap(false)
+	p.ResetLocalNetBackoff()
+	p.ClearCooldowns()
+	if isDeepSleep {
+		e.ytHuntFailStreak.Store(0)
+		transport.ResetWarpSkipCooldown()
+		e.addLog("INFO", "engine", "Выход из глубокого сна — сброс протухших сокетов/NAT и ускоренное восстановление пула")
+		if tb != nil {
+			tb.FlushWakeupState()
+		}
+		if gw != nil {
+			gw.CloseAllConns()
+		}
+	} else {
+		e.addLog("INFO", "engine", "Пробуждение экрана — проверка и быстрое восстановление сокетов после сна")
+	}
 	if tb != nil {
 		tb.PrewarmDomains([]string{"connectivitycheck.gstatic.com", "api.telegram.org"})
 	}
 	go func() {
 		p.ProbeActiveSlots(true)
 		_, _, healthyCnt, _, _, _ := p.Snapshot()
-		if healthyCnt < 2 {
+		if healthyCnt < 2 || (isDeepSleep && healthyCnt < cfg.MaxSlots) {
 			if warm := e.loadWarmNodes(cfg); len(warm) > 0 {
 				n := 8
 				if len(warm) < n {
@@ -2185,6 +2609,12 @@ func (e *Engine) NotifyWakeup() {
 			}
 		} else {
 			e.maybeHealDegradedPool("wakeup")
+		}
+		if isDeepSleep {
+			p.RefreshAgingSlotsAfterWake()
+			if cfg.EnableWarpFastLayer && !cfg.MultiHop && !cfg.StrictMultiHop && !cfg.StrictGoldExitOnly && p.WarpSlotCount() == 0 {
+				go e.bootstrapWarpLayer(e.ctx, cfg, p)
+			}
 		}
 	}()
 }
@@ -2230,9 +2660,19 @@ func (e *Engine) NotifyYouTubeActive(host string) {
 		// Step 1: Instant zero-wait fallback onto the fastest/cleanest already healthy slot.
 		if _, _, _, _, _, _, _, hasYT := p.YouTubeSlotInfo(); !hasYT {
 			if idx, ok := p.PinBestExistingYouTubeSlot(cfg.Routing.YouTubeNoAds); ok {
-				e.addLog("INFO", "youtube", fmt.Sprintf("Запущен YouTube (%s) — мгновенный старт через слот #%d, в фоне ищем теневой пул без рекламы", host, idx+1))
+				if cfg.Routing.YouTubeNoAds {
+					e.addLog("INFO", "youtube", fmt.Sprintf("Запущен YouTube (%s) — мгновенный старт через слот #%d, в фоне ищем теневой пул без рекламы", host, idx+1))
+				} else {
+					e.addLog("INFO", "youtube", fmt.Sprintf("Запущен YouTube (%s) — режим 4K, выбран самый быстрый слот #%d", host, idx+1))
+				}
 			}
 		}
+	}
+
+	// In explicit 4K mode (!YouTubeNoAds), never spawn a Shadow YouTube hunt or Turbo shadow slot;
+	// keep YouTube pinned directly onto the fastest main-pool channel.
+	if !cfg.Routing.YouTubeNoAds && !isForce {
+		return
 	}
 
 	// Step 2: Background hunt when we lack a healthy, sufficiently fast / ad-free Shadow YouTube slot.
@@ -2246,13 +2686,17 @@ func (e *Engine) NotifyYouTubeActive(host string) {
 	if !needBetter {
 		return
 	}
-	minInterval := int64(45)
+	minInterval := youtubeHuntMinIntervalSec(cfg.LowRAMMode, e.ytHuntFailStreak.Load())
 	if isShadow && noAds && spd > 0 && spd < minSpd && !isProactiveRefresh {
 		// Healthy ad-free shadow slowed down: throttle background re-hunts to every 5 minutes to prevent thrashing.
-		minInterval = 300
+		if minInterval < 300 {
+			minInterval = 300
+		}
 	} else if isShadow && !noAds && spd >= 1000 {
 		// Already running fast Turbo shadow: retry every 3 minutes so active viewing never stutters.
-		minInterval = 180
+		if minInterval < 180 {
+			minInterval = 180
+		}
 	}
 	now := time.Now().Unix()
 	if !isForce && now-e.ytLastHunt.Load() < minInterval {
@@ -2296,43 +2740,39 @@ func (e *Engine) NotifyYouTubeActive(host string) {
 			return
 		}
 
-		e.addLog("INFO", "youtube", fmt.Sprintf("Старт фоновой проверки YouTube-пула (порог >=%d кбит/с, проверка adPlacements + CDN)", minSpd))
+		e.addLog("INFO", "youtube", fmt.Sprintf("Старт фоновой проверки YouTube-пула (порог >=%d кбит/с, проверка GL + adPlacements + CDN, мультипротокол)", minSpd))
 		huntWorkers := 0
 		if cfg.LowRAMMode {
 			huntWorkers = 3
 		}
+		shOVPN, shProxies := e.collectShadowYouTubeCandidates(cfg)
 		scanCfg := scanner.Config{
-			Filter:               cfg.Filter,
-			DPIStrategy:          curDPI,
-			ProbeWorkers:         huntWorkers,
-			KeepaliveInterval:    ka,
-			PreferNoAdsYouTube:   cfg.Routing.YouTubeNoAds,
-			MinAdFreeYouTubeKbps: minSpd,
-			ExcludeExitIP:        excludeExitIP,
-			DNSServers:           dnsAddrs,
+			Filter:                cfg.Filter,
+			DPIStrategy:           curDPI,
+			ProbeWorkers:          huntWorkers,
+			KeepaliveInterval:     ka,
+			PreferNoAdsYouTube:    cfg.Routing.YouTubeNoAds,
+			MinAdFreeYouTubeKbps:  minSpd,
+			ExcludeExitIP:         excludeExitIP,
+			ShadowOVPNCandidates:  shOVPN,
+			ShadowProxyCandidates: shProxies,
+			DNSServers:            dnsAddrs,
 		}
-		ytNode, ytTun, isAdFree, err := scanner.RunYouTubeHunt(huntCtx, scanCfg, bl)
-		if err != nil || ytNode == nil || ytTun == nil {
-			if ytTun != nil {
-				_ = ytTun.Close()
+		ytNode, ytSlot, isAdFree, err := scanner.RunYouTubeHunt(huntCtx, scanCfg, bl)
+		if err != nil || ytNode == nil || transport.IsNil(ytSlot) || (cfg.Routing.YouTubeNoAds && !isAdFree) {
+			if !transport.IsNil(ytSlot) {
+				_ = ytSlot.Close()
+			}
+			// Pillar 3 Tier-4 WARP-AWG fallback: check up to 2 diverse EU carriers for WARP-egress GL=RU/unmonetized.
+			if cfg.Routing.YouTubeNoAds && huntCtx.Err() == nil && e.tryFallbackWarpYouTubeHunt(huntCtx, cfg, p, gw, effProf, dnsAddrs, isForce) {
+				e.ytHuntFailStreak.Store(0)
+				return
 			}
 			streak := e.ytHuntFailStreak.Add(1)
 			if err != nil && huntCtx.Err() == nil {
-				e.addLog("WARN", "youtube", fmt.Sprintf("Теневой поиск YouTube не нашёл новый узел (попытка #%d): %v", streak, err))
-			}
-			// Pass 2 fallback: when fresh hunt timed out and main pool is too slow for smooth playback,
-			// promote a verified fast Turbo relay from cache so YouTube doesn't stall on slow BRONZE slots.
-			if !isSlowRehunt && cfg.Routing.YouTubeNoAds && huntCtx.Err() == nil {
-				bestMain := 0
-				states, _, _, _, _, _ := p.Snapshot()
-				for _, st := range states {
-					if st.Healthy && st.SpeedKbps > bestMain {
-						bestMain = st.SpeedKbps
-					}
-				}
-				if bestMain < minSpd {
-					_ = e.tryActivateShadowCache(huntCtx, cfg, p, gw, bl, curDPI, effProf, ka, dnsAddrs, excludeExitIP, true)
-				}
+				e.addLog("WARN", "youtube", fmt.Sprintf("Теневой поиск YouTube не нашёл безрекламный узел (попытка #%d): %v", streak, err))
+			} else if err == nil && cfg.Routing.YouTubeNoAds && !isAdFree {
+				e.addLog("INFO", "youtube", fmt.Sprintf("Теневой поиск YouTube: найден только монетизируемый узел (попытка #%d) — пропускаем, остаёмся на основном пуле", streak))
 			}
 			return
 		}
@@ -2343,36 +2783,31 @@ func (e *Engine) NotifyYouTubeActive(host string) {
 				bestMain = st.SpeedKbps
 			}
 		}
-		// Never adopt a monetized Turbo shadow tunnel unless it clearly beats the active main pool
-		// with reasonable latency (prevents high-RTT relays from hijacking YouTube away from fast slots).
-		if !isAdFree {
-			tooSlow := bestMain > 0 && ytNode.SpeedKbps < bestMain+500
-			tooHighPing := bestMain >= 1500 && ytNode.TargetPingMs > 2200
-			if tooSlow || tooHighPing {
-				_ = ytTun.Close()
-				streak := e.ytHuntFailStreak.Add(1)
-				e.addLog("INFO", "youtube", fmt.Sprintf("Теневой поиск (Турбо) отклонён (#%d): %s (%s, %d кбит/с, %d мс) не превосходит основной пул (%d кбит/с)",
-					streak, ytNode.ExitIP, ytNode.ExitCountryCC, ytNode.SpeedKbps, ytNode.TargetPingMs, bestMain))
-				return
-			}
-		} else {
-			// Do not waste ~4.5 MiB RAM & 4 extra TCP sockets on a severely starved ad-free shadow
-			// that would be immediately bypassed onto a >=2x faster main pool slot anyway.
-			hardFloor := shadowCacheHardFloorKbps(effProf)
-			if ytNode.SpeedKbps > 0 && ytNode.SpeedKbps < hardFloor && bestMain >= 2200 && bestMain >= ytNode.SpeedKbps*2 {
-				_ = ytTun.Close()
-				streak := e.ytHuntFailStreak.Add(1)
-				e.addLog("INFO", "youtube", fmt.Sprintf("Теневой поиск отклонён (#%d, экономия RAM): %s (%s, %d кбит/с < %d) — основной пул %d кбит/с быстрее ≥2×",
-					streak, ytNode.ExitIP, ytNode.ExitCountryCC, ytNode.SpeedKbps, hardFloor, bestMain))
-				return
-			}
+		// Reject high-RTT ad-free relays (>1200ms when main pool is healthy) to prevent YT.onesie 307/IO timeouts.
+		maxPing := maxHealthyAdFreeShadowPingMs(bestMain)
+		if ytNode.TargetPingMs > maxPing {
+			_ = ytSlot.Close()
+			streak := e.ytHuntFailStreak.Add(1)
+			e.addLog("INFO", "youtube", fmt.Sprintf("Теневой поиск отклонён (#%d, высокий пинг): %s (%s, %d мс > %d мс, %d кбит/с)",
+				streak, ytNode.ExitIP, ytNode.ExitCountryCC, ytNode.TargetPingMs, maxPing, ytNode.SpeedKbps))
+			return
+		}
+		// Do not waste RAM & extra TCP sockets on a severely starved ad-free shadow
+		// that would be immediately bypassed onto a >=2x faster main pool slot anyway.
+		hardFloor := shadowCacheHardFloorKbps(effProf)
+		if ytNode.SpeedKbps > 0 && ytNode.SpeedKbps < hardFloor && bestMain >= 2200 && bestMain >= ytNode.SpeedKbps*2 {
+			_ = ytSlot.Close()
+			streak := e.ytHuntFailStreak.Add(1)
+			e.addLog("INFO", "youtube", fmt.Sprintf("Теневой поиск отклонён (#%d, экономия RAM): %s (%s, %d кбит/с < %d) — основной пул %d кбит/с быстрее ≥2×",
+				streak, ytNode.ExitIP, ytNode.ExitCountryCC, ytNode.SpeedKbps, hardFloor, bestMain))
+			return
 		}
 		// On degraded-shadow re-hunt, do not replace an active healthy shadow with an even slower candidate.
 		if isSlowRehunt && prevShadowSpd > 0 {
 			if _, _, _, curLiveSpd, _, _, curIsSh, curOK := p.YouTubeSlotInfo(); curOK && curIsSh {
 				floor := curLiveSpd + 500
 				if ytNode.SpeedKbps < minSpd && ytNode.SpeedKbps < floor {
-					_ = ytTun.Close()
+					_ = ytSlot.Close()
 					e.ytHuntFailStreak.Add(1)
 					e.addLog("INFO", "youtube", fmt.Sprintf("Теневой поиск: лучший кандидат %s (%s, %d кбит/с) не быстрее текущего (%d кбит/с) — сохраняем текущий слот",
 						ytNode.ExitIP, ytNode.ExitCountryCC, ytNode.SpeedKbps, curLiveSpd))
@@ -2386,24 +2821,20 @@ func (e *Engine) NotifyYouTubeActive(host string) {
 			e.recordLiveProbedNode(cfg, *ytNode)
 		}
 		e.saveShadowYouTubeCache(cfg, *ytNode)
-		var slotYT transport.TransportSlot
-		if ytTun != nil {
-			slotYT = ytTun
-		}
-		if !p.AdoptYouTubeTunnel(*ytNode, slotYT) {
-			_ = ytTun.Close()
+		if !p.AdoptYouTubeTunnel(*ytNode, ytSlot) {
+			_ = ytSlot.Close()
 			return
 		}
-		if gw != nil && isAdFree && ytNode.SpeedKbps >= minSpd {
-			// Drop sticky HTTP/2 Cronet sockets on monetized slots only when the ad-free shadow is genuinely fast.
-			gw.CloseYouTubeNonShadowConns()
+		e.ytLastGeoReverifyUnix.Store(time.Now().Unix())
+		if isAdFree {
+			e.flushYouTubeCutoverState(gw)
 		}
 		mode := "Тень Турбо (баннеры фильтруются DNS)"
 		if isAdFree {
 			mode = "Тень без рекламы (проверено)"
 		}
-		e.addLog("INFO", "youtube", fmt.Sprintf("YouTube пул (%s): %s (%s) • %d кбит/с • %d мс",
-			mode, ytNode.ExitIP, ytNode.ExitCountryCC, ytNode.SpeedKbps, ytNode.TargetPingMs))
+		e.addLog("INFO", "youtube", fmt.Sprintf("YouTube пул (%s, %s): %s (%s) • %d кбит/с • %d мс",
+			mode, ytNode.Candidate.Proto, ytNode.ExitIP, ytNode.ExitCountryCC, ytNode.SpeedKbps, ytNode.TargetPingMs))
 	}()
 }
 
@@ -2436,6 +2867,13 @@ func (e *Engine) warmShadowYouTubeDelayed(ctx context.Context) {
 	}
 }
 
+func maxHealthyAdFreeShadowPingMs(bestMainKbps int) int {
+	if bestMainKbps >= 2200 {
+		return 1200
+	}
+	return 1800
+}
+
 func (e *Engine) tryActivateShadowCache(
 	ctx context.Context,
 	cfg Config,
@@ -2449,6 +2887,9 @@ func (e *Engine) tryActivateShadowCache(
 	excludeExitIP string,
 	allowTurboFallback bool,
 ) bool {
+	if !cfg.Routing.YouTubeNoAds {
+		return false
+	}
 	cached := e.loadShadowYouTubeCache(cfg, bl)
 	if len(cached) == 0 {
 		return false
@@ -2479,52 +2920,51 @@ func (e *Engine) tryActivateShadowCache(
 			// Pass 1 already tested ad-free entries right before Pass 2.
 			continue
 		}
-		nodeDPI := n.DPIStrategy
-		if nodeDPI == "" {
-			nodeDPI = dpiStrategy
+		var slot transport.TransportSlot
+		var err error
+		if n.Candidate.ProxyURI != "" {
+			tCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+			slot, _, _, _, err = scanner.DialProxyTransportSlotWithOptions(tCtx, n.Candidate.ProxyURI, !n.Candidate.IsCustom)
+			cancel()
+		} else {
+			nodeDPI := n.DPIStrategy
+			if nodeDPI == "" {
+				nodeDPI = dpiStrategy
+			}
+			tCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			slot, err = ovpn.Start(tCtx, ovpn.DialOptions{
+				OVPNRaw:           n.Candidate.OVPNRaw,
+				DNSServers:        dnsAddrs,
+				DialTimeout:       4200 * time.Millisecond,
+				KeepaliveInterval: ka,
+				SkipCertVerify:    true,
+				DPIStrategy:       nodeDPI,
+			})
+			cancel()
 		}
-		tCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		tun, err := ovpn.Start(tCtx, ovpn.DialOptions{
-			OVPNRaw:           n.Candidate.OVPNRaw,
-			DNSServers:        dnsAddrs,
-			DialTimeout:       4200 * time.Millisecond,
-			KeepaliveInterval: ka,
-			SkipCertVerify:    true,
-			DPIStrategy:       nodeDPI,
-		})
-		cancel()
-		if err != nil {
+		if err != nil || transport.IsNil(slot) {
 			continue
 		}
-		// Verify YouTube playback, current ad-free status, AND live burst throughput before promoting cached shadow slot.
-		tr := &http.Transport{
-			DialContext:           tun.DialContext,
-			DisableKeepAlives:     false,
-			TLSHandshakeTimeout:   4 * time.Second,
-			ResponseHeaderTimeout: 4500 * time.Millisecond,
-		}
-		hc := &http.Client{
-			Timeout:   5500 * time.Millisecond,
-			Transport: tr,
-		}
-		pCtx, pCancel := context.WithTimeout(ctx, 6*time.Second)
-		reachable, verifiedAF := scanner.VerifyWatchNoAdsQuick(pCtx, hc)
-		pCancel()
-		if !reachable || (cfg.Routing.YouTubeNoAds && !verifiedAF && !allowTurboFallback) {
-			tr.CloseIdleConnections()
-			_ = tun.Close()
+		// Verify YouTube playback, Google INNERTUBE_CONTEXT_GL, zero ads, and live googlevideo.com speed.
+		vCtx, vCancel := context.WithTimeout(ctx, 9*time.Second)
+		ytLat, liveKbps, verifiedAF, googleGL, fullOK := scanner.VerifyTransportSlotYouTubeNoAds(vCtx, slot, n.ExitCountryCC)
+		vCancel()
+		if !fullOK || (cfg.Routing.YouTubeNoAds && !verifiedAF && !allowTurboFallback) {
+			_ = slot.Close()
 			n.AdFreeYT = false
 			continue
 		}
-		bCtx, bCancel := context.WithTimeout(ctx, 3800*time.Millisecond)
-		liveKbps := scanner.MeasureBurstThroughputKbps(bCtx, hc, 262144, 3400*time.Millisecond)
-		bCancel()
-		tr.CloseIdleConnections()
+		if ytLat > 0 {
+			n.TargetPingMs = ytLat
+		}
 		rttCtx, rttCancel := context.WithTimeout(ctx, 1800*time.Millisecond)
-		if liveRTT, rerr := tun.ProbeHealth(rttCtx, dnsAddrs); rerr == nil && liveRTT > 0 {
+		if liveRTT, rerr := slot.ProbeHealth(rttCtx, dnsAddrs); rerr == nil && liveRTT > 0 && n.TargetPingMs == 0 {
 			n.TargetPingMs = liveRTT
 		}
 		rttCancel()
+		if verifiedAF && googleGL != "" && split.IsNoAdsYouTubeCountry(googleGL) {
+			n.ExitCountryCC = googleGL
+		}
 		bestMainSpd := 0
 		if p != nil {
 			states, _, _, _, _, _ := p.Snapshot()
@@ -2535,14 +2975,21 @@ func (e *Engine) tryActivateShadowCache(
 			}
 		}
 		accepted := false
-		if verifiedAF || !cfg.Routing.YouTubeNoAds {
+		maxPing := maxHealthyAdFreeShadowPingMs(bestMainSpd)
+		if n.TargetPingMs > maxPing {
+			_ = slot.Close()
+			e.addLog("INFO", "youtube", fmt.Sprintf("Теневой YouTube-кэш отклонён (%s, %s): пинг %d мс > %d мс (live=%d кбит/с)",
+				n.ExitIP, n.ExitCountryCC, n.TargetPingMs, maxPing, liveKbps))
+			continue
+		}
+		if verifiedAF {
 			accepted = shouldAcceptCachedShadowKbps(deviceProfile, liveKbps, bestMainSpd)
 		} else {
 			// Turbo fallback must clearly meet the full profile bandwidth target and beat the main pool.
 			accepted = liveKbps >= minKbps && liveKbps > bestMainSpd+300
 		}
 		if !accepted {
-			_ = tun.Close()
+			_ = slot.Close()
 			e.addLog("INFO", "youtube", fmt.Sprintf("Теневой YouTube-кэш отклонён (%s, %s): live=%d кбит/с < порога %d кбит/с (main=%d, кэш был %d, adFree=%v)",
 				n.ExitIP, n.ExitCountryCC, liveKbps, minKbps, bestMainSpd, n.SpeedKbps, verifiedAF))
 			continue
@@ -2550,20 +2997,21 @@ func (e *Engine) tryActivateShadowCache(
 		n.AdFreeYT = verifiedAF
 		n.SpeedKbps = liveKbps
 		n.ProbedAt = time.Now()
-		if !p.AdoptYouTubeTunnel(n, tun) {
-			_ = tun.Close()
+		if !p.AdoptYouTubeTunnel(n, slot) {
+			_ = slot.Close()
 			continue
 		}
+		e.ytLastGeoReverifyUnix.Store(time.Now().Unix())
 		e.saveShadowYouTubeCache(cfg, n)
-		if gw != nil && n.AdFreeYT && n.SpeedKbps >= minKbps {
-			gw.CloseYouTubeNonShadowConns()
+		if n.AdFreeYT {
+			e.flushYouTubeCutoverState(gw)
 		}
 		tag := "резерв Турбо"
 		if n.AdFreeYT {
 			tag = "без рекламы"
 		}
-		e.addLog("INFO", "youtube", fmt.Sprintf("Теневой YouTube-кэш поднят (%s): %s (%s) • %d кбит/с live",
-			tag, n.ExitIP, n.ExitCountryCC, n.SpeedKbps))
+		e.addLog("INFO", "youtube", fmt.Sprintf("Теневой YouTube-кэш поднят (%s, %s): %s (%s) • %d кбит/с live",
+			tag, n.Candidate.Proto, n.ExitIP, n.ExitCountryCC, n.SpeedKbps))
 		return true
 	}
 	return false
@@ -2573,11 +3021,18 @@ func (e *Engine) saveShadowYouTubeCache(cfg Config, node scanner.ProbedNode) {
 	if cfg.DataDir == "" || node.ExitIP == "" {
 		return
 	}
-	if node.Candidate.OVPNBase64 == "" && len(node.Candidate.OVPNRaw) > 0 {
-		node.Candidate.OVPNBase64 = base64.StdEncoding.EncodeToString(node.Candidate.OVPNRaw)
-	}
-	if node.Candidate.OVPNBase64 == "" {
+	// Never persist ephemeral WARP accounts/endpoints as standalone shadow cache entries.
+	srcLow := strings.ToLower(strings.TrimSpace(node.Candidate.Source))
+	if srcLow == "warp_awg" || srcLow == "warp_masque" {
 		return
+	}
+	if node.Candidate.ProxyURI == "" {
+		if node.Candidate.OVPNBase64 == "" && len(node.Candidate.OVPNRaw) > 0 {
+			node.Candidate.OVPNBase64 = base64.StdEncoding.EncodeToString(node.Candidate.OVPNRaw)
+		}
+		if node.Candidate.OVPNBase64 == "" {
+			return
+		}
 	}
 	if node.ProbedAt.IsZero() {
 		node.ProbedAt = time.Now()
@@ -2586,10 +3041,12 @@ func (e *Engine) saveShadowYouTubeCache(cfg Config, node scanner.ProbedNode) {
 	existing := e.loadShadowYouTubeCache(cfg, nil)
 	merged := []scanner.ProbedNode{node}
 	for _, ex := range existing {
-		if ex.ExitIP != "" && ex.ExitIP != node.ExitIP {
+		same := (ex.Candidate.ProxyURI != "" && ex.Candidate.ProxyURI == node.Candidate.ProxyURI) ||
+			(ex.ExitIP != "" && ex.ExitIP == node.ExitIP && ex.Candidate.ProxyURI == node.Candidate.ProxyURI)
+		if !same {
 			merged = append(merged, ex)
 		}
-		if len(merged) >= 4 {
+		if len(merged) >= 6 {
 			break
 		}
 	}
@@ -2613,10 +3070,24 @@ func (e *Engine) loadShadowYouTubeCache(cfg Config, bl *catalog.Blacklist) []sca
 	}
 	out := make([]scanner.ProbedNode, 0, len(list))
 	for _, n := range list {
-		if n.Candidate.OVPNBase64 == "" {
+		if !n.ProbedAt.IsZero() && time.Since(n.ProbedAt) > 2*time.Hour {
 			continue
 		}
-		if !n.ProbedAt.IsZero() && time.Since(n.ProbedAt) > 2*time.Hour {
+		// Auto-purge stale cached nodes from countries removed from noAdsYouTubeCountries (e.g. BY/MD).
+		if n.AdFreeYT && !split.IsNoAdsYouTubeCountry(n.ExitCountryCC) {
+			continue
+		}
+		if n.Candidate.ProxyURI != "" {
+			if !catalog.IsSafePublicProxyHost(n.Candidate.EntryIP, n.Candidate.Port) {
+				continue
+			}
+			if bl != nil && (bl.Contains(n.ExitIP) || bl.Contains(n.Candidate.EntryIP)) {
+				continue
+			}
+			out = append(out, n)
+			continue
+		}
+		if n.Candidate.OVPNBase64 == "" {
 			continue
 		}
 		ovpnRaw, err := base64.StdEncoding.DecodeString(n.Candidate.OVPNBase64)
@@ -2682,8 +3153,6 @@ func (e *Engine) NotifyNetworkChanged(networkType string) {
 	prevScanCancel := e.scanCancel
 	e.mu.Unlock()
 	if prevNet != networkType {
-		ovpn.GlobalSoftEtherCircular().ResetAll()
-		ovpn.GlobalDPIDirectCircular().ResetAll()
 		ovpn.ResetSE16KBCache()
 		transport.ResetWarpSkipCooldown()
 		e.warpRegenStreak.Store(0)
@@ -2698,6 +3167,7 @@ func (e *Engine) NotifyNetworkChanged(networkType string) {
 		if e.blockCache != nil {
 			e.blockCache.Clear()
 		}
+		e.ApplyCachedBlockCheckForNetwork()
 	}
 
 	if !running {
@@ -2717,6 +3187,11 @@ func (e *Engine) NotifyNetworkChanged(networkType string) {
 	if p != nil {
 		p.SetDeviceOnline(true)
 		p.SetPowerProfile(eff, screenOn)
+		dualActive := cfg.DualNicBonding && !cfg.LowRAMMode && eff == "wifi" && netbridge.HasSocketBinder()
+		p.SetDualNicEnabled(dualActive)
+		e.SetDualNICActive(dualActive)
+	} else {
+		e.SetDualNICActive(false)
 	}
 	if gw != nil {
 		gw.SetNetworkProfile(eff)
@@ -2796,7 +3271,7 @@ func (e *Engine) launchNetProbeAsync(ctx context.Context, cfg Config, networkTyp
 		e.netProbeMu.Unlock()
 		return
 	}
-	if ctx == nil || ctx.Err() != nil || !e.deviceOnline.Load() {
+	if ctx == nil || ctx.Err() != nil || !e.deviceOnline.Load() || (!force && e.IsVideoActive()) {
 		return
 	}
 	nowUnix := time.Now().Unix()
@@ -3029,16 +3504,28 @@ func (e *Engine) RunLeakTest(ctx context.Context) LeakTestResult {
 		openPorts = tunbridge.CheckOpenVPNPorts(ctx, p, targetSlot, info.Query)
 	}()
 
-	rep := scanner.EvaluateFiveOracles(ctx, inTunnelClient, info.Query, info)
-	hasUnchecked := false
-	for i := 1; i < len(rep.Oracles); i++ {
-		if !rep.Oracles[i].Checked {
-			hasUnchecked = true
-			break
+	var rep scanner.ReputationReport
+	if !cfg.EnableOracleCheck {
+		rep = scanner.ReputationReport{
+			ExitIP:           info.Query,
+			Tier:             "SILVER",
+			CleanCount:       0,
+			TotalCount:       0,
+			FunctionalOK:     true,
+			FunctionalDetail: "Проверка 5 оракулов отключена в настройках",
 		}
-	}
-	if hasUnchecked && ctx.Err() == nil {
-		rep = scanner.RetryUncheckedOracles(ctx, inTunnelClient, rep, info)
+	} else {
+		rep = scanner.EvaluateFiveOracles(ctx, inTunnelClient, info.Query, info)
+		hasUnchecked := false
+		for i := 1; i < len(rep.Oracles); i++ {
+			if !rep.Oracles[i].Checked {
+				hasUnchecked = true
+				break
+			}
+		}
+		if hasUnchecked && ctx.Err() == nil {
+			rep = scanner.RetryUncheckedOracles(ctx, inTunnelClient, rep, info)
+		}
 	}
 	auxWG.Wait()
 
@@ -3119,7 +3606,75 @@ func (e *Engine) GetConfig() Config {
 	return e.cfg
 }
 
+// SetNetworkFingerprint records a sanitized SSID/MCC+MNC identifier and restores its BlockCheck winner.
+func (e *Engine) SetNetworkFingerprint(fp string) {
+	fp = strings.TrimSpace(fp)
+	e.mu.Lock()
+	changed := e.networkFingerprint != fp
+	e.networkFingerprint = fp
+	e.mu.Unlock()
+	if changed {
+		e.ApplyCachedBlockCheckForNetwork()
+	}
+}
+
+// SetDualNICActive records whether Android Dual-NIC cellular bonding is currently engaged.
+func (e *Engine) SetDualNICActive(active bool) {
+	e.dualNicActive.Store(active)
+}
+
+// IsAntiAIActive reports true only when Anti-AI BurstReshape is enabled AND actually active on a compatible bridge.
+func (e *Engine) IsAntiAIActive() bool {
+	if e.antiAI == nil || !e.antiAI.Active() {
+		return false
+	}
+	if e.antiAiCompatSlots.Load() > 0 {
+		return true
+	}
+	r, _ := e.antiAI.Stats()
+	return r > 0
+}
+
+// SnapshotLiveTelemetry returns compact live state (~1.5 KB) omitting the heavy ProbedNodes slice.
+func (e *Engine) SnapshotLiveTelemetry() Snapshot {
+	return e.buildSnapshot(false)
+}
+
+// ProbedNodesIfChanged returns stripped ProbedNodes only if revision changed from sinceRev.
+func (e *Engine) ProbedNodesIfChanged(sinceRev uint64) ProbedNodesDelta {
+	curRev := e.probedRevision.Load()
+	if curRev == sinceRev {
+		return ProbedNodesDelta{Changed: false, ProbedRevision: curRev}
+	}
+	e.mu.RLock()
+	var probed []scanner.ProbedNode
+	if len(e.probedNodes) > 0 {
+		if len(e.probedNodesUI) == len(e.probedNodes) && e.probedNodesUIHead == &e.probedNodes[0] {
+			probed = e.probedNodesUI
+		} else {
+			probed = make([]scanner.ProbedNode, len(e.probedNodes))
+			copy(probed, e.probedNodes)
+			for i := range probed {
+				probed[i].Candidate.OVPNBase64 = ""
+				probed[i].Candidate.OVPNRaw = nil
+				probed[i].Candidate.ProxyURI = ""
+			}
+		}
+	}
+	curRev = e.probedRevision.Load()
+	e.mu.RUnlock()
+	return ProbedNodesDelta{
+		Changed:        true,
+		ProbedRevision: curRev,
+		ProbedNodes:    probed,
+	}
+}
+
 func (e *Engine) Snapshot() Snapshot {
+	return e.buildSnapshot(true)
+}
+
+func (e *Engine) buildSnapshot(includeProbed bool) Snapshot {
 	e.mu.RLock()
 	running := e.running
 	scanning := e.scanning
@@ -3134,9 +3689,8 @@ func (e *Engine) Snapshot() Snapshot {
 	dpiStr := e.dpiStrategy
 	netTyp := e.networkType
 	devProf := e.deviceProfile
-	// Reuse pre-stripped immutable UI slice so 500ms Android polls allocate zero O(N) ProbedNode copies.
 	var probed []scanner.ProbedNode
-	if len(e.probedNodes) > 0 {
+	if includeProbed && len(e.probedNodes) > 0 {
 		if len(e.probedNodesUI) == len(e.probedNodes) && e.probedNodesUIHead == &e.probedNodes[0] {
 			probed = e.probedNodesUI
 		} else {
@@ -3195,6 +3749,18 @@ func (e *Engine) Snapshot() Snapshot {
 		ScanProgress:    scanProg,
 		TxBytesPerSec:   txSec,
 		RxBytesPerSec:   rxSec,
+		ProbedRevision:  e.probedRevision.Load(),
+		DualNICActive:   e.dualNicActive.Load(),
+		AntiAIActive:    e.IsAntiAIActive(),
+	}
+	e.mu.RLock()
+	tb := e.tun
+	e.mu.RUnlock()
+	if tb != nil {
+		snap.PrivateDNSBlockedCount = tb.PrivateDNSBlockedCount()
+	}
+	if w, ok := e.blockCheckCachedWinner.Load().(string); ok {
+		snap.BlockCheckCachedWinner = w
 	}
 	snap.CommunityAliveCount = int(e.communityAlive.Load())
 	if cfg.Routing.BlockAds {
@@ -3259,19 +3825,26 @@ func (e *Engine) Snapshot() Snapshot {
 			snap.YouTubeShadow = ytShadow
 			snap.YouTubeExitIP = ytExit
 			snap.YouTubeCountry = ytCC
+			snap.YouTubeProto = p.YouTubeSlotProto()
 			snap.YouTubeSpeed = ytSpd
 			snap.YouTubeLatency = ytLat
-			if e.ytHunting.Load() && (!ytAF || !ytShadow) && cfg.Routing.YouTubeNoAds {
-				snap.YouTubeStatus = "hunting"
-			} else if ytAF {
-				snap.YouTubeStatus = "ad_free"
+			if cfg.Routing.YouTubeNoAds {
+				if ytShadow && ytAF {
+					snap.YouTubeStatus = "ad_free"
+				} else if e.ytHunting.Load() {
+					snap.YouTubeStatus = "hunting"
+				} else {
+					snap.YouTubeStatus = "no_adfree_found"
+				}
 			} else if ytSpd >= 2000 {
 				snap.YouTubeStatus = "turbo"
 			} else {
 				snap.YouTubeStatus = "fast_pool"
 			}
-		} else if e.ytHunting.Load() && e.ytTriggeredByUser.Load() {
+		} else if e.ytHunting.Load() && (e.ytTriggeredByUser.Load() || cfg.Routing.YouTubeNoAds) {
 			snap.YouTubeStatus = "hunting"
+		} else if cfg.Routing.YouTubeNoAds && running && snap.HealthySlots > 0 && e.ytHuntFailStreak.Load() > 0 {
+			snap.YouTubeStatus = "no_adfree_found"
 		}
 		if running && snap.HealthySlots > 0 {
 			snap.ErrorCategory = ""
@@ -3309,7 +3882,132 @@ func (e *Engine) Snapshot() Snapshot {
 	}
 	e.logMu.Unlock()
 
+	snap.PoolInventory = e.computePoolInventory(cfg, snap.Slots, probed, catCnt)
 	return snap
+}
+
+func (e *Engine) computePoolInventory(cfg Config, slots []pool.SlotState, probed []scanner.ProbedNode, catCnt int) PoolInventory {
+	var inv PoolInventory
+	if len(probed) == 0 {
+		e.mu.RLock()
+		probed = e.probedNodes
+		e.mu.RUnlock()
+	}
+
+	// 1. Active healthy slots per protocol family.
+	for _, s := range slots {
+		if !s.Healthy {
+			continue
+		}
+		switch scanner.ClassifyProtocolBucket(s.Proto, s.TransportKind, "") {
+		case "vless":
+			inv.VLESS.ActiveSlots++
+		case "warp":
+			inv.WARP.ActiveSlots++
+		case "hysteria2":
+			inv.Hysteria2.ActiveSlots++
+		case "extra":
+			inv.Extra.ActiveSlots++
+		default:
+			inv.Standard.ActiveSlots++
+		}
+	}
+
+	// 2. Verified & ready nodes in probedNodes (excluding REJECTED).
+	for _, n := range probed {
+		if strings.EqualFold(n.Reputation.Tier, "REJECTED") {
+			continue
+		}
+		switch scanner.ClassifyProtocolBucket(n.Candidate.Proto, "", n.Candidate.Source) {
+		case "vless":
+			inv.VLESS.Verified++
+		case "warp":
+			inv.WARP.Verified++
+		case "hysteria2":
+			inv.Hysteria2.Verified++
+		case "extra":
+			inv.Extra.Verified++
+		default:
+			inv.Standard.Verified++
+		}
+	}
+
+	// 3. Catalog / configured totals per protocol family (index + feeds + custom keys/confs + WARP pool).
+	e.mu.RLock()
+	idxURIs := e.indexCommunityURIs
+	idxWarpEPs := len(e.indexWarpEndpoints)
+	e.mu.RUnlock()
+
+	idxVLESS, idxHY2, idxExtra := 0, 0, 0
+	for _, c := range idxURIs {
+		switch scanner.ClassifyProtocolBucket(c.Protocol, "", c.SourceName) {
+		case "vless":
+			idxVLESS++
+		case "hysteria2":
+			idxHY2++
+		case "extra":
+			idxExtra++
+		}
+	}
+	custVLESS, custHY2, custExtra := 0, 0, 0
+	for _, raw := range cfg.Filter.CustomProxyURIs {
+		low := strings.ToLower(strings.TrimSpace(raw))
+		switch {
+		case strings.HasPrefix(low, "vless://"):
+			custVLESS++
+		case strings.HasPrefix(low, "hy2://"), strings.HasPrefix(low, "hysteria2://"):
+			custHY2++
+		case strings.HasPrefix(low, "trojan://"), strings.HasPrefix(low, "webtunnel://"):
+			custExtra++
+		}
+	}
+
+	inv.VLESS.CatalogTotal = max(int(e.rawCommVLESS.Load()), idxVLESS) + custVLESS
+	if inv.VLESS.Verified > inv.VLESS.CatalogTotal {
+		inv.VLESS.CatalogTotal = inv.VLESS.Verified
+	}
+	if inv.VLESS.ActiveSlots > inv.VLESS.Verified {
+		inv.VLESS.Verified = inv.VLESS.ActiveSlots
+	}
+
+	inv.Hysteria2.CatalogTotal = max(int(e.rawCommHY2.Load()), idxHY2) + custHY2
+	if inv.Hysteria2.Verified > inv.Hysteria2.CatalogTotal {
+		inv.Hysteria2.CatalogTotal = inv.Hysteria2.Verified
+	}
+	if inv.Hysteria2.ActiveSlots > inv.Hysteria2.Verified {
+		inv.Hysteria2.Verified = inv.Hysteria2.ActiveSlots
+	}
+
+	warpEndpointsTotal := len(transport.DefaultWarpAWGEndpoints) + len(transport.DefaultWarpEndpoints) + idxWarpEPs + len(cfg.Filter.CustomWireGuardConfs)
+	if !cfg.EnableWarpFastLayer {
+		warpEndpointsTotal = len(cfg.Filter.CustomWireGuardConfs)
+	}
+	inv.WARP.CatalogTotal = max(warpEndpointsTotal, inv.WARP.Verified)
+	if inv.WARP.ActiveSlots > inv.WARP.Verified {
+		inv.WARP.Verified = inv.WARP.ActiveSlots
+	}
+
+	stdCat := max(catCnt, int(e.rawCatalogStandard.Load())) + len(cfg.Filter.CustomOVPNProfiles)
+	inv.Standard.CatalogTotal = max(stdCat, inv.Standard.Verified)
+	if inv.Standard.ActiveSlots > inv.Standard.Verified {
+		inv.Standard.Verified = inv.Standard.ActiveSlots
+	}
+
+	inv.Extra.CatalogTotal = max(int(e.rawCommExtra.Load()), idxExtra) + custExtra
+	if strings.TrimSpace(cfg.CloudRelayURL) != "" {
+		inv.Extra.CatalogTotal++
+	}
+	if strings.TrimSpace(cfg.WebTunnelURL) != "" {
+		inv.Extra.CatalogTotal++
+	}
+	if inv.Extra.Verified > inv.Extra.CatalogTotal {
+		inv.Extra.CatalogTotal = inv.Extra.Verified
+	}
+	if inv.Extra.ActiveSlots > inv.Extra.Verified {
+		inv.Extra.Verified = inv.Extra.ActiveSlots
+	}
+
+	return inv
 }
 
 // NotificationSummary returns a compact (~250-byte) notification status payload without copying
@@ -3352,8 +4050,9 @@ func (e *Engine) NotificationSummary() NotificationSummary {
 	return sum
 }
 
-// Stop shuts down TUN, gateway, pool, and background goroutines cleanly without ever hanging.
+// Stop shuts down TUN, gateway, pool, and background goroutines cleanly in <500ms without ever hanging.
 func (e *Engine) Stop() {
+	e.RequestStopFast()
 	e.mu.Lock()
 	if !e.running {
 		e.connectionStage = "disconnected"
@@ -3364,6 +4063,10 @@ func (e *Engine) Stop() {
 	e.running = false
 	e.scanning = false
 	e.ytTriggeredByUser.Store(false)
+	e.ytLastGeoReverifyUnix.Store(0)
+	e.ytWarpProbeLastUnix.Store(0)
+	e.screenOffUnix.Store(0)
+	e.deepWakeFlag.Store(false)
 	e.connectionStage = "stopping"
 	e.statusText = "Отключение..."
 	cancel := e.cancel
@@ -3447,7 +4150,7 @@ func (e *Engine) Stop() {
 	}()
 	select {
 	case <-done:
-	case <-time.After(1100 * time.Millisecond):
+	case <-time.After(350 * time.Millisecond):
 	}
 
 	e.mu.Lock()
@@ -3466,6 +4169,12 @@ func (e *Engine) Stop() {
 func applyRuntimeNetworkProfile(effProf string, tb *tunbridge.Bridge) {
 	ovpn.SetSoftEtherUDPNetworkProfile(effProf)
 	ovpn.SetDNSNetworkProfile(effProf)
+	transport.SetHysteria2NetworkProfile(effProf, false)
+	if effProf == "cellular" {
+		transport.SetVlessH2PoolSize(2)
+	} else {
+		transport.SetVlessH2PoolSize(3)
+	}
 	if tb != nil {
 		tb.SetNetworkProfile(effProf)
 	}
@@ -3597,6 +4306,11 @@ func (e *Engine) recoverFromZeroHealthySlots() {
 				engCtx := e.ctx
 				e.mu.RUnlock()
 				go e.bootstrapWarpLayer(engCtx, cfg, p)
+			} else if !cfg.MultiHop && !cfg.StrictMultiHop && !cfg.StrictGoldExitOnly {
+				e.mu.RLock()
+				engCtx := e.ctx
+				e.mu.RUnlock()
+				go e.escalateWhitelistBridge(engCtx, cfg, p, stage)
 			}
 		}
 	}
@@ -3608,6 +4322,140 @@ func (e *Engine) recoverFromZeroHealthySlots() {
 	}
 	if !scanning && (healthyAfterRace == 0 || time.Since(lastScan) >= 12*time.Minute || p.CandidateCount() == 0) {
 		go e.TriggerScan()
+	}
+}
+
+func (e *Engine) escalateWhitelistBridge(ctx context.Context, cfg Config, p *pool.Pool, stage transport.EscalationStage) {
+	if p == nil || ctx == nil || ctx.Err() != nil {
+		return
+	}
+	e.mu.RLock()
+	nodes := append([]scanner.ProbedNode(nil), e.probedNodes...)
+	e.mu.RUnlock()
+
+	dnsAddrs := parseDNSAddrs(cfg.DNSServers)
+	adoptSlot := func(proto, tier string, slot transport.TransportSlot, isBurstReshapeCompat bool) bool {
+		pCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		rtt, err := slot.ProbeHealth(pCtx, dnsAddrs)
+		cancel()
+		if err != nil {
+			_ = slot.Close()
+			return false
+		}
+		if rtt <= 0 {
+			rtt = 120
+		}
+		ep := slot.Endpoint()
+		epHost := ep
+		epPort := 443
+		if h, pStr, splitErr := net.SplitHostPort(ep); splitErr == nil {
+			epHost = h
+			if pnPort, convErr := fmt.Sscanf(pStr, "%d", &epPort); convErr != nil || pnPort != 1 {
+				epPort = 443
+			}
+		}
+		pn := scanner.ProbedNode{
+			Candidate: catalog.Candidate{
+				ID:           fmt.Sprintf("%s-%d", proto, slot.ID()),
+				HostName:     epHost,
+				EntryIP:      epHost,
+				Port:         epPort,
+				Proto:        proto,
+				CountryShort: "CR",
+				CountryLong:  "Cloud Relay",
+				IsCustom:     true,
+			},
+			TCPPingMs:     rtt,
+			TargetPingMs:  rtt,
+			SpeedKbps:     12000,
+			ExitIP:        epHost,
+			ExitCountryCC: "CR",
+			Reputation:    scanner.ReputationReport{Tier: tier},
+		}
+		if !p.AttachExternalSlot(pn, slot, true) {
+			_ = slot.Close()
+			return false
+		}
+		if isBurstReshapeCompat {
+			e.antiAiCompatSlots.Add(1)
+			go func(done <-chan struct{}) {
+				<-done
+				e.antiAiCompatSlots.Add(-1)
+			}(slot.Done())
+		}
+		e.addLog("INFO", "ladder", fmt.Sprintf("Мост %s (%s) подключён • RTT %d мс", proto, slot.Endpoint(), rtt))
+		return true
+	}
+
+	switch stage {
+	case transport.StageWebTunnel:
+		if strings.TrimSpace(cfg.CloudRelayURL) != "" && strings.TrimSpace(cfg.CloudRelaySecret) != "" {
+			slot, err := transport.NewCloudRelaySlot(transport.CloudRelayConfig{
+				BaseURL:      cfg.CloudRelayURL,
+				Secret:       cfg.CloudRelaySecret,
+				GhostSNIs:    cfg.CloudRelayGhostSNIs,
+				MonthlyCapGB: cfg.CloudRelayMonthlyCapGB,
+				DataDir:      cfg.DataDir,
+				AntiAI:       e.antiAI,
+			})
+			if err != nil {
+				e.addLog("WARN", "ladder", fmt.Sprintf("CloudRelay config error: %v", err))
+			} else if adoptSlot("cloudrelay", "FAST", slot, true) {
+				return
+			}
+		}
+		if strings.TrimSpace(cfg.WebTunnelURL) != "" {
+			if wc, err := transport.ParseWebTunnelURI(cfg.WebTunnelURL); err == nil {
+				if slot, serr := transport.NewWebTunnelSlot(wc); serr == nil {
+					if adoptSlot("webtunnel", "FAST", slot, false) {
+						return
+					}
+				}
+			}
+		}
+		for _, n := range nodes {
+			if strings.EqualFold(n.Candidate.Proto, "webtunnel") && n.Candidate.ProxyURI != "" {
+				if err := e.connectModularProbedNode(ctx, p, n); err == nil {
+					return
+				}
+			}
+		}
+	case transport.StageTURN:
+		if cfg.LowRAMMode {
+			e.addLog("INFO", "ladder", "StageWebRTC_SFU пропущен на ТВ (LowRAMMode)")
+			return
+		}
+		if strings.TrimSpace(cfg.TurnRelayAddr) != "" {
+			if slot, err := transport.NewWebRTCSFUSlot(transport.WebRTCSFUConfig{TurnServerAddr: cfg.TurnRelayAddr}, cfg.LowRAMMode); err == nil {
+				_ = adoptSlot("webrtc_sfu", "FAST", slot, false)
+			}
+		}
+	case transport.StageDNSTT:
+		if strings.TrimSpace(cfg.DNSTTDomain) != "" {
+			resAddr := strings.TrimSpace(cfg.DNSTTResolver)
+			if resAddr == "" {
+				resAddr = "8.8.8.8:53"
+			}
+			dc := &transport.DNSTTBootstrapClient{TunnelDomain: cfg.DNSTTDomain, ResolverAddr: resAddr}
+			q, err := dc.EncodeTXTQuery(0x5247, []byte("bootstrap"))
+			if err != nil {
+				e.addLog("WARN", "ladder", fmt.Sprintf("DNSTT encode failed: %v", err))
+				return
+			}
+			d := net.Dialer{Timeout: 3500 * time.Millisecond}
+			c, err := d.DialContext(ctx, "udp", resAddr)
+			if err == nil {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+				_, _ = c.Write(q)
+				buf := make([]byte, 1500)
+				if n, rerr := c.Read(buf); rerr == nil && n > 12 {
+					if pay, derr := dc.DecodeTXTAnswer(buf[:n]); derr == nil && len(pay) > 0 {
+						e.addLog("INFO", "ladder", fmt.Sprintf("DNSTT TXT бутстрап получил %d B", len(pay)))
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -3627,6 +4475,7 @@ func (e *Engine) bandwidthLoop(ctx context.Context) {
 	slotZeroRxTicks := make(map[int]int, 9)
 	prevWallUnix := time.Now().Unix()
 	var lastWakeProbeUnix int64
+	lastCloudIndexRefreshUnix := prevWallUnix
 	for {
 		select {
 		case <-ctx.Done():
@@ -3646,6 +4495,7 @@ func (e *Engine) bandwidthLoop(ctx context.Context) {
 
 			e.mu.RLock()
 			p := e.pool
+			gwCopy := e.gateway
 			scanning := e.scanning
 			scanStarted := e.scanStartedAt
 			cfgCopy := e.cfg
@@ -3686,6 +4536,7 @@ func (e *Engine) bandwidthLoop(ctx context.Context) {
 			states, _, healthyCnt, tx, rx, _ := p.Snapshot()
 			if wallJump >= 45 && wallNow-lastWakeProbeUnix >= 60 {
 				lastWakeProbeUnix = wallNow
+				e.deepWakeFlag.Store(true)
 				e.addLog("INFO", "engine", fmt.Sprintf("Обнаружен выход из глубокого сна (%dс) — проверка и быстрое восстановление пула", wallJump))
 				go e.NotifyWakeup()
 			}
@@ -3713,9 +4564,9 @@ func (e *Engine) bandwidthLoop(ctx context.Context) {
 					prevSlotTx[st.Index] = st.TxBytes
 					if onlineNow && st.ActiveStreams > 0 && txDelta >= 512 && rxDelta == 0 {
 						slotZeroRxTicks[st.Index]++
-						if slotZeroRxTicks[st.Index] >= 7 {
+						if slotZeroRxTicks[st.Index] >= 4 {
 							slotZeroRxTicks[st.Index] = 0
-							go p.RecordSlotStall(st.Index, "tx_without_rx_7s")
+							go p.RecordSlotStall(st.Index, "tx_without_rx_4s")
 						}
 					} else if rxDelta > 0 || !onlineNow {
 						slotZeroRxTicks[st.Index] = 0
@@ -3740,9 +4591,9 @@ func (e *Engine) bandwidthLoop(ctx context.Context) {
 				prevSlotTx[pool.ShadowSlotIndex] = shTx
 				if onlineNow && shTxDelta >= 512 && shRxDelta == 0 {
 					slotZeroRxTicks[pool.ShadowSlotIndex]++
-					if slotZeroRxTicks[pool.ShadowSlotIndex] >= 7 {
+					if slotZeroRxTicks[pool.ShadowSlotIndex] >= 4 {
 						slotZeroRxTicks[pool.ShadowSlotIndex] = 0
-						go p.RecordSlotStall(pool.ShadowSlotIndex, "tx_without_rx_7s")
+						go p.RecordSlotStall(pool.ShadowSlotIndex, "tx_without_rx_4s")
 					}
 				} else if shRxDelta > 0 || !onlineNow {
 					slotZeroRxTicks[pool.ShadowSlotIndex] = 0
@@ -3757,12 +4608,17 @@ func (e *Engine) bandwidthLoop(ctx context.Context) {
 			// paused while screen is off or device is offline to save battery and prevent hunt storms.
 			if shadowAutoHeal && proxyStreaming && ytNoAds && healthyCnt > 0 && screenOn && onlineNow && !e.ytHunting.Load() &&
 				!startedAt.IsZero() && time.Since(startedAt) >= 20*time.Second {
-				_, shExit, shCC, shSpd, _, _, isShadow, shOK := p.YouTubeSlotInfo()
+				_, shExit, shCC, shSpd, _, shAF, isShadow, shOK := p.YouTubeSlotInfo()
 				minShKbps := minHealthyShadowKbps(effProf)
 				if shOK && isShadow && shSpd > 0 && shSpd < minShKbps && bestMainSpeed >= minShKbps && bestMainSpeed >= shSpd*2 {
 					shadowSlowTicks++
 				} else {
 					shadowSlowTicks = 0
+				}
+				// Periodic live GeoIP drift guard (every 20 min) on active ad-free Shadow #99.
+				if shOK && isShadow && shAF && !e.ytReverifying.Load() && wallNow-e.ytLastGeoReverifyUnix.Load() >= 20*60 {
+					e.ytLastGeoReverifyUnix.Store(wallNow)
+					go e.reverifyActiveShadowYouTube(ctx, cfgCopy, p, gwCopy)
 				}
 				healCooldownSec := shadowHealCooldownSec(lowRam, e.ytHuntFailStreak.Load())
 				if wallNow-lastShadowHealUnix >= healCooldownSec && p.ShadowNeedsProactiveRefresh(48*time.Minute) {
@@ -3845,17 +4701,49 @@ func (e *Engine) bandwidthLoop(ctx context.Context) {
 				deficitTicks = 0
 			}
 
-			// Autonomous WARP self-heal: if WARP is enabled, absent from the pool, and backoff elapsed,
-			// regenerate a clean Cloudflare WARP slot in background.
+			// Autonomous WARP self-heal: respect 60m direct cooldown & exponential backoff to avoid 10m storms.
 			if cfgCopy.EnableWarpFastLayer && !cfgCopy.MultiHop && !cfgCopy.StrictMultiHop && !cfgCopy.StrictGoldExitOnly &&
 				healthyCnt > 0 && !scanning && (screenOn || effProf == "tv") && onlineNow &&
-				!p.HasAnyWarpSlot() && !e.warpBootstrapping.Load() && !transport.IsWarpSkipped(time.Now()) &&
+				!p.HasAnyWarpSlot() && !e.warpBootstrapping.Load() && !transport.IsWarpDirectSkipped(time.Now()) &&
 				!startedAt.IsZero() && time.Since(startedAt) >= 40*time.Second {
 				prevRegen := e.warpLastRegenUnix.Load()
 				waitSec := warpRegenBackoffSec(e.warpRegenStreak.Load())
 				if wallNow-prevRegen >= waitSec && e.warpLastRegenUnix.CompareAndSwap(prevRegen, wallNow) {
 					go e.bootstrapWarpLayerWithOptions(ctx, cfgCopy, p, false)
 				}
+			}
+
+			// Periodic background refresh of the signed Ed25519 cloud index every 30 minutes
+			// so long-lived VPN sessions pick up fresh VPNGate + VLESS/HY2 nodes without manual restart.
+			if onlineNow && (screenOn || effProf == "tv") && !scanning && healthyCnt > 0 &&
+				wallNow-lastCloudIndexRefreshUnix >= 30*60 {
+				lastCloudIndexRefreshUnix = wallNow
+				go e.refreshCloudIndexInBackground(ctx, cfgCopy, p)
+			}
+
+			// 90s auto-demote probe from escalated whitelist bridges back to StageNormal when direct ISP lifts filtering.
+			if cfgCopy.WhitelistLadderEnabled && e.ladder != nil && e.ladder.Stage() > transport.StageNormal &&
+				onlineNow && e.ladderAutoPromoting.CompareAndSwap(false, true) {
+				go func(probeCfg Config, curPool *pool.Pool) {
+					defer e.ladderAutoPromoting.Store(false)
+					e.ladder.TryAutoPromote(time.Now(), func() bool {
+						statesSnap, _, hCnt, _, _, _ := curPool.Snapshot()
+						if hCnt <= 0 {
+							return false
+						}
+						for _, st := range statesSnap {
+							if st.Healthy && (st.Proto == "softether" || st.Proto == "tcp" || st.Proto == "udp") {
+								return true
+							}
+						}
+						_ = probeCfg
+						return false
+					})
+					if e.ladder.Stage() == transport.StageNormal {
+						e.SetWhitelistStage("normal")
+						e.addLog("INFO", "ladder", "Лестница белых списков: прямой путь восстановился — возврат в обычный режим")
+					}
+				}(cfgCopy, p)
 			}
 
 			nextDelay := 1 * time.Second
@@ -4090,6 +4978,10 @@ func (e *Engine) bootstrapModularTransports(ctx context.Context, cfg Config) {
 				if wc, err := transport.ParseWebTunnelURI(raw); err == nil {
 					keepCustomEPs[net.JoinHostPort(wc.Host, fmt.Sprintf("%d", wc.Port))] = true
 				}
+			case strings.HasPrefix(low, "trojan://"):
+				if tc, err := transport.ParseTrojanURI(raw); err == nil {
+					keepCustomEPs[net.JoinHostPort(tc.Host, fmt.Sprintf("%d", tc.Port))] = true
+				}
 			}
 		}
 		p.CloseCustomSlotsNotIn("custom", keepCustomEPs)
@@ -4151,6 +5043,20 @@ func (e *Engine) bootstrapModularTransports(ctx context.Context, cfg Config) {
 					continue
 				}
 				slot, host, remark = s, wc.Host, wc.Remark
+			case strings.HasPrefix(low, "trojan://"):
+				tc, err := transport.ParseTrojanURI(raw)
+				if err != nil {
+					e.addLog("WARN", "plugin", "Некорректная ссылка Trojan: "+err.Error())
+					continue
+				}
+				if p.HasEndpoint(net.JoinHostPort(tc.Host, fmt.Sprintf("%d", tc.Port))) {
+					continue
+				}
+				s, err := transport.NewTrojanSlot(tc)
+				if err != nil {
+					continue
+				}
+				slot, host, remark = s, tc.Host, tc.Remark
 			default:
 				continue
 			}
@@ -4345,13 +5251,13 @@ func sortWarmNodesForSpeedPriority(nodes []scanner.ProbedNode) {
 func warpRegenBackoffSec(streak int32) int64 {
 	switch {
 	case streak <= 0:
-		return 15
+		return 60
 	case streak == 1:
-		return 45
+		return 300
 	case streak == 2:
-		return 120
+		return 900
 	default:
-		return 600
+		return 1800
 	}
 }
 
@@ -4412,15 +5318,9 @@ func (e *Engine) isPhase2Scanning() bool {
 }
 
 func (e *Engine) handleWarpSlotDied(endpoint, kind, reason string) {
-	// Always remove the dead WARP node from UI/probedNodes, delete stale credentials,
-	// and demote the failed endpoint so any future WARP bootstrap generates a clean profile.
-	e.removeProbedNodesByPredicate(func(n scanner.ProbedNode) bool {
-		src := strings.ToLower(strings.TrimSpace(n.Candidate.Source))
-		if src != "warp_awg" && src != "warp_masque" {
-			return false
-		}
-		return endpoint == "" || n.ExitIP == endpoint || n.Candidate.Endpoint() == endpoint
-	})
+	// Record dead endpoint for prioritization. If direct Cloudflare is NOT in 60m cooldown,
+	// immediately remove the dead WARP profile and clear stale accounts so next run regenerates cleanly;
+	// if direct WARP IS paused (relayed carrier drop), keep credentials and cancel any storm!
 	e.recordFailedWarpEndpoint(endpoint)
 
 	e.mu.RLock()
@@ -4430,8 +5330,22 @@ func (e *Engine) handleWarpSlotDied(endpoint, kind, reason string) {
 	engCtx := e.ctx
 	e.mu.RUnlock()
 
+	directSkipped := transport.IsWarpDirectSkipped(time.Now())
+	if (reason == "tunnel_closed" || reason == "health_evict") && directSkipped {
+		e.warpLastRegenUnix.Store(time.Now().Unix())
+		e.warpRegenStreak.Add(1)
+		e.addLog("INFO", "warp", fmt.Sprintf("WARP слот %s (%s) закрыт (%s) — прямой WARP на паузе, шторм отменён", endpoint, kind, reason))
+		return
+	}
+
+	e.removeProbedNodesByPredicate(func(n scanner.ProbedNode) bool {
+		src := strings.ToLower(strings.TrimSpace(n.Candidate.Source))
+		if src != "warp_awg" && src != "warp_masque" {
+			return false
+		}
+		return endpoint == "" || n.ExitIP == endpoint || n.Candidate.Endpoint() == endpoint
+	})
 	transport.DeleteWarpCachedAccounts(cfg.DataDir)
-	transport.ResetWarpSkipCooldown()
 
 	if !running || p == nil || !cfg.EnableWarpFastLayer || cfg.MultiHop || cfg.StrictMultiHop || cfg.StrictGoldExitOnly {
 		return
@@ -4441,10 +5355,11 @@ func (e *Engine) handleWarpSlotDied(endpoint, kind, reason string) {
 	}
 	nowUnix := time.Now().Unix()
 	prevRegen := e.warpLastRegenUnix.Load()
-	waitSec := warpRegenBackoffSec(e.warpRegenStreak.Load())
+	streak := e.warpRegenStreak.Add(1)
+	waitSec := warpRegenBackoffSec(streak)
 	if prevRegen > 0 && nowUnix-prevRegen < waitSec {
 		rem := waitSec - (nowUnix - prevRegen)
-		e.addLog("INFO", "warp", fmt.Sprintf("WARP слот %s (%s) отключён (%s) — профиль удалён, повторная генерация через %d с", endpoint, kind, reason, rem))
+		e.addLog("INFO", "warp", fmt.Sprintf("WARP слот %s (%s) отключён (%s) — профиль удалён, повторная проверка через %d с", endpoint, kind, reason, rem))
 		return
 	}
 	if !e.warpLastRegenUnix.CompareAndSwap(prevRegen, nowUnix) {
@@ -4462,16 +5377,39 @@ func (e *Engine) bootstrapWarpLayerWithOptions(ctx context.Context, cfg Config, 
 	if ctx == nil || ctx.Err() != nil || p == nil {
 		return
 	}
-	if !forceFresh && transport.IsWarpSkipped(time.Now()) {
-		e.addLog("INFO", "warp", "Проверка WARP: SKIP — активна пауза 15 мин после блокировки Cloudflare")
+	directSkipped := transport.IsWarpDirectSkipped(time.Now())
+	if !forceFresh && directSkipped {
+		e.addLog("INFO", "warp", "Проверка WARP: SKIP — активна пауза 60 мин после блокировки прямого Cloudflare")
 		return
 	}
 	if !e.warpBootstrapping.CompareAndSwap(false, true) {
 		return
 	}
 	defer e.warpBootstrapping.Store(false)
-	if p.HasAnyWarpSlot() {
+	maxWarpSlots := 1
+	if !cfg.LowRAMMode && cfg.MaxSlots >= 6 {
+		maxWarpSlots = 2
+	}
+	if p.WarpSlotCount() >= maxWarpSlots {
 		return
+	}
+	// If direct Cloudflare WARP is in 60m cooldown (only network switch / deep wake resets it),
+	// never hammer the 50 blocked direct AWG/MASQUE endpoints — skip straight to Tier 4 only if pool lacks fast slots.
+	if directSkipped {
+		states, _, _, _, _, _ := p.Snapshot()
+		fastCnt := 0
+		for _, st := range states {
+			if st.Healthy && (st.SpeedKbps >= 5000 || strings.EqualFold(st.Tier, "FAST")) {
+				fastCnt++
+			}
+		}
+		if p.WarpSlotCount() > 0 || fastCnt >= 2 {
+			e.warpLastRegenUnix.Store(time.Now().Unix())
+			if cur := e.warpRegenStreak.Load(); cur < 3 {
+				e.warpRegenStreak.Store(3)
+			}
+			return
+		}
 	}
 	// Wait up to 12s for primary slot #1 to come online so WARP registration can route through the pool
 	// when api.cloudflareclient.com is filtered directly (exits immediately once slot #1 is healthy).
@@ -4498,7 +5436,7 @@ func (e *Engine) bootstrapWarpLayerWithOptions(ctx context.Context, cfg Config, 
 			}
 		}
 	}
-	if p.HasAnyWarpSlot() || ctx.Err() != nil {
+	if p.WarpSlotCount() >= maxWarpSlots || ctx.Err() != nil {
 		return
 	}
 	if forceFresh {
@@ -4506,57 +5444,129 @@ func (e *Engine) bootstrapWarpLayerWithOptions(ctx context.Context, cfg Config, 
 	}
 
 	dnsAddrs := parseDNSAddrs(cfg.DNSServers)
-	dialViaPool := poolDialHost(p, "api.cloudflareclient.com")
+	dialViaPool := poolNonWarpDial(p, true)
 	demoted := e.failedWarpEndpointsCopy()
+	e.mu.RLock()
+	idxWarp := append([]string(nil), e.indexWarpEndpoints...)
+	e.mu.RUnlock()
+	baseMasque := append(idxWarp, transport.DefaultWarpEndpoints...)
 	awgEndpoints := transport.PrioritizeWarpEndpoints(transport.DefaultWarpAWGEndpoints, demoted)
-	masqueEndpoints := transport.PrioritizeWarpEndpoints(transport.DefaultWarpEndpoints, demoted)
+	masqueEndpoints := transport.PrioritizeWarpEndpoints(baseMasque, demoted)
 
-	// Tier 1: WARP-AWG across expanded clean CF IPs/ports (162.159.192-195.*, 188.114.*, 8.6.112.*).
-	wgCachePath := ""
+	// Tier 1: WARP-AWG across expanded clean CF IPs/ports (162.159.192-195.*, 188.114.*, 8.6.112.*)
+	// using a pre-warmed multi-account pool (up to 2 independent accounts on phones/high-RAM TV).
+	wgPoolPath := ""
 	if cfg.DataDir != "" {
-		wgCachePath = filepath.Join(cfg.DataDir, "warp_wg_account.json")
+		wgPoolPath = filepath.Join(cfg.DataDir, "warp_accounts_pool.json")
 	}
-	regCtx, cancel := context.WithTimeout(ctx, 9*time.Second)
-	wgAcc, wgErr := transport.LoadOrRegisterWarpWGAccount(regCtx, wgCachePath, dialViaPool)
-	cancel()
-	if wgErr == nil && wgAcc != nil {
-		awgCtx, awgCancel := context.WithTimeout(ctx, 8*time.Second)
-		awgSlot, awgProbe := transport.ProbeWarpAWG(awgCtx, wgAcc, awgEndpoints, dnsAddrs)
-		awgCancel()
-		if awgSlot != nil && awgProbe.Mode == transport.WarpPathAWG {
-			hCtx, hCancel := context.WithTimeout(ctx, 3*time.Second)
-			healthRTT, hErr := awgSlot.ProbeHealth(hCtx, dnsAddrs)
-			hCancel()
-			if hErr == nil {
-				if healthRTT > 0 {
-					awgProbe.RTTMs = healthRTT
-				}
-				if e.attachWarmWarpNode(cfg, p, awgSlot, awgProbe) {
-					e.warpRegenStreak.Store(0)
-				} else {
-					e.warpRegenStreak.Add(1)
-					e.warpLastRegenUnix.Store(time.Now().Unix())
-				}
-				return
-			}
-			_ = awgSlot.Close()
-			e.addLog("INFO", "warp", fmt.Sprintf("WARP-AWG рукопожатие прошло (%s), но 1.1.1.1 недоступен (%v) — пробуем MASQUE", awgProbe.Endpoint, hErr))
-		} else {
-			e.addLog("INFO", "warp", "WARP-AWG: "+awgProbe.Reason+" — пробуем MASQUE H3/H2")
+	regCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	wgAccounts := transport.LoadOrRegisterWarpWGAccountPool(regCtx, wgPoolPath, maxWarpSlots, dialViaPool)
+	if len(wgAccounts) == 0 {
+		wgCachePath := ""
+		if cfg.DataDir != "" {
+			wgCachePath = filepath.Join(cfg.DataDir, "warp_wg_account.json")
 		}
-	} else if wgErr != nil {
-		e.addLog("INFO", "warp", "WARP-AWG регистрация недоступна ("+wgErr.Error()+") — пробуем MASQUE H3/H2")
+		if single, err := transport.LoadOrRegisterWarpWGAccount(regCtx, wgCachePath, dialViaPool); err == nil && single != nil {
+			wgAccounts = append(wgAccounts, single)
+		}
+	}
+	cancel()
+
+	awgAttached := false
+	if !directSkipped {
+		if len(wgAccounts) > 0 && !p.HasTransportKind("warp_awg") {
+			awgCtx, awgCancel := context.WithTimeout(ctx, 8*time.Second)
+			awgSlot, awgProbe := transport.ProbeWarpAWG(awgCtx, wgAccounts[0], awgEndpoints, dnsAddrs)
+			awgCancel()
+			if awgSlot != nil && awgProbe.Mode == transport.WarpPathAWG {
+				hCtx, hCancel := context.WithTimeout(ctx, 3*time.Second)
+				healthRTT, hErr := awgSlot.ProbeHealth(hCtx, dnsAddrs)
+				hCancel()
+				if hErr == nil {
+					if healthRTT > 0 {
+						awgProbe.RTTMs = healthRTT
+					}
+					if e.attachWarmWarpNode(cfg, p, awgSlot, awgProbe) {
+						e.warpRegenStreak.Store(0)
+						awgAttached = true
+						demoted = append(demoted, awgProbe.Endpoint)
+						masqueEndpoints = transport.PrioritizeWarpEndpoints(baseMasque, demoted)
+					}
+				} else {
+					_ = awgSlot.Close()
+					e.addLog("INFO", "warp", fmt.Sprintf("WARP-AWG рукопожатие прошло (%s), но 1.1.1.1 недоступен (%v) — пробуем MASQUE", awgProbe.Endpoint, hErr))
+				}
+			} else {
+				e.addLog("INFO", "warp", "WARP-AWG: "+awgProbe.Reason+" — пробуем MASQUE H3/H2")
+			}
+		} else if len(wgAccounts) == 0 {
+			e.addLog("INFO", "warp", "WARP-AWG регистрация недоступна — пробуем MASQUE H3/H2")
+		}
 	}
 
-	// Tier 2/3: Expanded WARP MASQUE (HTTP/3 -> HTTP/2 over TLS with SNI masking).
-	probeCtx, probeCancel := context.WithTimeout(ctx, 10*time.Second)
-	probe := transport.ProbeWarpMASQUESmart(probeCtx, masqueEndpoints, transport.DefaultWarpMASQUESNIs)
-	probeCancel()
-	e.addLog("INFO", "warp", fmt.Sprintf("Проверка MASQUE (%d эндпоинтов): %s — %s", len(masqueEndpoints), probe.Mode.String(), probe.Reason))
-	if probe.Mode == transport.WarpPathSkip {
-		e.warpRegenStreak.Add(1)
-		e.warpLastRegenUnix.Store(time.Now().Unix())
+	// Stop if we already hit target WARP slot quota (always 1 on LowRAMMode / compact pools, up to 2 on >=6 slots).
+	if p.WarpSlotCount() >= maxWarpSlots {
 		return
+	}
+
+	// Tier 2/3: Expanded WARP MASQUE (HTTP/3 -> HTTP/2 over TLS with SNI masking) as either primary WARP
+	// or diverse secondary WARP slot on a distinct Cloudflare endpoint. Skip when direct CF is in 60m cooldown.
+	var probe transport.WarpProbeResult
+	if directSkipped {
+		probe = transport.WarpProbeResult{Mode: transport.WarpPathSkip, Reason: "прямой Cloudflare на паузе 60 мин"}
+	} else {
+		probeCtx, probeCancel := context.WithTimeout(ctx, 10*time.Second)
+		probe = transport.ProbeWarpMASQUESmart(probeCtx, masqueEndpoints, transport.DefaultWarpMASQUESNIs)
+		probeCancel()
+		e.addLog("INFO", "warp", fmt.Sprintf("Проверка MASQUE (%d эндпоинтов): %s — %s", len(masqueEndpoints), probe.Mode.String(), probe.Reason))
+	}
+
+	var warpDialFn func(context.Context, string, string) (net.Conn, error)
+	if probe.Mode == transport.WarpPathSkip {
+		// Tier 4 fallback: when ISP blocks ALL direct Cloudflare WARP IP ranges (AWG + direct H3/H2),
+		// establish a native WireGuard WARP-AWG tunnel over UDP through an active non-WARP pool slot!
+		// (Cloudflare's consumer MASQUE endpoint 162.159.198.1:443 requires HTTP/3 QUIC and rejects H2 CONNECT-IP
+		// with HTTP 400, whereas WireGuard UDP on 162.159.195.1:2408 works natively over gVisor OpenVPN/SoftEther UDP!)
+		nonWarpSlots := p.OrderedNonWarpHealthySlots()
+		if !awgAttached && p.WarpSlotCount() == 0 && len(nonWarpSlots) > 0 && ctx.Err() == nil {
+			if len(wgAccounts) == 0 {
+				rRegCtx, rRegCancel := context.WithTimeout(ctx, 6*time.Second)
+				wgAccounts = transport.LoadOrRegisterWarpWGAccountPool(rRegCtx, wgPoolPath, maxWarpSlots, dialViaPool)
+				rRegCancel()
+			}
+			if len(wgAccounts) > 0 {
+				relayUDPDial := poolNonWarpDial(p, false)
+				rCtx, rCancel := context.WithTimeout(ctx, 6*time.Second)
+				relaySlot, relayProbe := transport.ProbeWarpAWGViaDialer(rCtx, wgAccounts[0], dnsAddrs, relayUDPDial)
+				rCancel()
+				e.addLog("INFO", "warp", fmt.Sprintf("Tier 4 WARP-AWG через пул: %s — %s", relayProbe.Mode.String(), relayProbe.Reason))
+				if relaySlot != nil && relayProbe.Mode == transport.WarpPathAWG {
+					hCtx, hCancel := context.WithTimeout(ctx, 4*time.Second)
+					hRTT, hErr := relaySlot.ProbeHealth(hCtx, dnsAddrs)
+					hCancel()
+					if hErr == nil {
+						if hRTT > 0 {
+							relayProbe.RTTMs = hRTT
+						}
+						if e.attachWarmWarpNode(cfg, p, relaySlot, relayProbe) {
+							e.warpRegenStreak.Store(0)
+							return
+						}
+					} else {
+						_ = relaySlot.Close()
+						transport.SetWarpSkipCooldown(time.Now())
+						e.addLog("WARN", "warp", "Tier 4 WARP-AWG поднялся, но проверка 1.1.1.1 не прошла: "+hErr.Error())
+					}
+				}
+			}
+		}
+		if probe.Mode == transport.WarpPathSkip {
+			if !awgAttached {
+				e.warpRegenStreak.Add(1)
+				e.warpLastRegenUnix.Store(time.Now().Unix())
+			}
+			return
+		}
 	}
 
 	cachePath := ""
@@ -4572,8 +5582,8 @@ func (e *Engine) bootstrapWarpLayerWithOptions(ctx context.Context, cfg Config, 
 		e.addLog("WARN", "warp", "Регистрация MASQUE пропущена: "+err.Error())
 		return
 	}
-	cCtx, cCancel := context.WithTimeout(ctx, 7*time.Second)
-	ws, err := transport.ConnectWarpSlot(cCtx, acc, probe, dnsAddrs)
+	cCtx, cCancel := context.WithTimeout(ctx, 8*time.Second)
+	ws, err := transport.ConnectWarpSlotWithDialer(cCtx, acc, probe, dnsAddrs, warpDialFn)
 	cCancel()
 	if err != nil {
 		e.warpRegenStreak.Add(1)
@@ -4581,7 +5591,7 @@ func (e *Engine) bootstrapWarpLayerWithOptions(ctx context.Context, cfg Config, 
 		e.addLog("WARN", "warp", "Не удалось поднять WARP/MASQUE слот: "+err.Error())
 		return
 	}
-	hCtx, hCancel := context.WithTimeout(ctx, 3*time.Second)
+	hCtx, hCancel := context.WithTimeout(ctx, 4*time.Second)
 	hRTT, hErr := ws.ProbeHealth(hCtx, dnsAddrs)
 	hCancel()
 	if hErr != nil {
@@ -4602,6 +5612,49 @@ func (e *Engine) bootstrapWarpLayerWithOptions(ctx context.Context, cfg Config, 
 	}
 }
 
+type trackedPoolConn struct {
+	net.Conn
+	p       *pool.Pool
+	slotIdx int
+	once    sync.Once
+}
+
+func (c *trackedPoolConn) Close() error {
+	c.once.Do(func() {
+		if c.p != nil {
+			c.p.EndStream(c.slotIdx)
+		}
+	})
+	return c.Conn.Close()
+}
+
+// poolNonWarpDial returns a dialer routed exclusively over healthy non-WARP pool slots
+// (preventing WARP-over-WARP recursion), spreading concurrent probes across distinct carrier slots
+// and pinning activeStreams on the chosen carrier slot until Close so pool upgrades can never evict it.
+func poolNonWarpDial(p *pool.Pool, allowDirectFallback bool) func(context.Context, string, string) (net.Conn, error) {
+	var rr atomic.Uint32
+	return func(dCtx context.Context, network, address string) (net.Conn, error) {
+		if p != nil {
+			slots := p.OrderedNonWarpHealthySlots()
+			if n := len(slots); n > 0 {
+				start := int(rr.Add(1)-1) % n
+				for off := 0; off < n; off++ {
+					idx := slots[(start+off)%n]
+					if c, err := p.DialSlot(dCtx, idx, network, address); err == nil {
+						p.BeginStream(idx)
+						return &trackedPoolConn{Conn: c, p: p, slotIdx: idx}, nil
+					}
+				}
+			}
+		}
+		if !allowDirectFallback {
+			return nil, errors.New("no healthy non-WARP pool slot available for WARP relay")
+		}
+		var d net.Dialer
+		return d.DialContext(dCtx, network, address)
+	}
+}
+
 func (e *Engine) attachWarmWarpNode(cfg Config, p *pool.Pool, slot transport.TransportSlot, probe transport.WarpProbeResult) bool {
 	hostPart, portStr := splitEndpointHostPort(probe.Endpoint)
 	portNum := 443
@@ -4614,6 +5667,16 @@ func (e *Engine) attachWarmWarpNode(cfg Config, p *pool.Pool, slot transport.Tra
 	if sourceKind == "warp_awg" {
 		idPrefix = "warp_awg:"
 	}
+	estSpeedKbps := 25000
+	allowUpgrade := true
+	relayNote := ""
+	if probe.ViaPool {
+		// Honest throughput ceiling for relayed WARP-H2-over-pool so direct high-speed slots stay preferred for 4K.
+		// Never evict the sole non-WARP carrier slot!
+		estSpeedKbps = 6500
+		allowUpgrade = len(p.OrderedNonWarpHealthySlots()) >= 2
+		relayNote = " через пул"
+	}
 	node := scanner.ProbedNode{
 		Candidate: catalog.Candidate{
 			ID:           idPrefix + probe.Endpoint,
@@ -4624,14 +5687,14 @@ func (e *Engine) attachWarmWarpNode(cfg Config, p *pool.Pool, slot transport.Tra
 			Source:       sourceKind,
 			CountryShort: "CF",
 			CountryLong:  "Cloudflare WARP",
-			SpeedBps:     25000 * 1000,
+			SpeedBps:     int64(estSpeedKbps) * 1000,
 			Score:        0,
 		},
 		ExitIP:        probe.Endpoint,
 		ExitCountryCC: "CF",
 		ExitCountry:   "Cloudflare WARP",
 		TargetPingMs:  probe.RTTMs,
-		SpeedKbps:     25000,
+		SpeedKbps:     estSpeedKbps,
 		ProbedAt:      time.Now(),
 		Reputation: scanner.ReputationReport{
 			ExitIP:       probe.Endpoint,
@@ -4642,13 +5705,447 @@ func (e *Engine) attachWarmWarpNode(cfg Config, p *pool.Pool, slot transport.Tra
 		},
 	}
 	e.recordLiveProbedNode(cfg, node)
-	if !p.AttachExternalSlot(node, slot, true) {
+	if !p.AttachExternalSlot(node, slot, allowUpgrade) {
 		_ = slot.Close()
-		e.addLog("INFO", "warp", fmt.Sprintf("%s (%s, %d мс) готов в списке узлов, все слоты уже быстрее", probe.Mode.String(), probe.Endpoint, probe.RTTMs))
+		// Keep verified WARP node visible in probedNodes/UI, and back off 30 min so bandwidthLoop
+		// does not repeatedly run a 50-endpoint storm just to reject it again.
+		e.warpLastRegenUnix.Store(time.Now().Unix())
+		if cur := e.warpRegenStreak.Load(); cur < 3 {
+			e.warpRegenStreak.Store(3)
+		}
+		e.addLog("INFO", "warp", fmt.Sprintf("%s%s (%s, %d мс) готов в списке узлов, все слоты уже быстрее (пауза 30 мин)", probe.Mode.String(), relayNote, probe.Endpoint, probe.RTTMs))
 		return false
 	}
-	e.addLog("INFO", "warp", fmt.Sprintf("Поднят быстрый резервный слот %s (%s, %d мс)", probe.Mode.String(), probe.Endpoint, probe.RTTMs))
+	e.addLog("INFO", "warp", fmt.Sprintf("Поднят быстрый резервный слот %s%s (%s, %d мс)", probe.Mode.String(), relayNote, probe.Endpoint, probe.RTTMs))
+	// Pillar 3 Path A: opportunistically check whether Google geolocates this WARP egress as RU/unmonetized.
+	if cfg.Routing.YouTubeNoAds && !e.ytWarpProbing.Load() {
+		if _, _, _, _, _, shAF, isSh, shOK := p.YouTubeSlotInfo(); !shOK || !isSh || !shAF {
+			e.mu.RLock()
+			rootCtx := e.ctx
+			e.mu.RUnlock()
+			if rootCtx != nil && rootCtx.Err() == nil {
+				go e.maybePromoteWarpEgressForYouTube(rootCtx, cfg, p, probe)
+			}
+		}
+	}
 	return true
+}
+
+func (e *Engine) flushYouTubeCutoverState(gw *gateway.Gateway) {
+	if gw != nil {
+		gw.CloseYouTubeNonShadowConns()
+	}
+	e.mu.RLock()
+	tb := e.tun
+	e.mu.RUnlock()
+	if tb != nil {
+		tb.FlushYouTubeNonShadowNAT()
+		tb.ClearDNSCache()
+	}
+}
+
+func (e *Engine) collectShadowYouTubeCandidates(cfg Config) ([]catalog.Candidate, []catalog.ProxyCandidate) {
+	e.mu.RLock()
+	ovpnOut := append([]catalog.Candidate(nil), e.indexShadowYTOvpn...)
+	idxShProxies := append([]catalog.ProxyCandidate(nil), e.indexShadowYTProxies...)
+	feedShProxies := append([]catalog.ProxyCandidate(nil), e.shadowFeedProxyURIs...)
+	idxComm := append([]catalog.ProxyCandidate(nil), e.indexCommunityURIs...)
+	probed := append([]scanner.ProbedNode(nil), e.probedNodes...)
+	e.mu.RUnlock()
+
+	seen := make(map[string]struct{}, 128)
+	var proxiesOut []catalog.ProxyCandidate
+	addProxy := func(pc catalog.ProxyCandidate) {
+		if pc.URI == "" || !catalog.IsSafePublicProxyHost(pc.Host, pc.Port) {
+			return
+		}
+		k := strings.ToLower(pc.Protocol) + ":" + strings.ToLower(pc.Host) + ":" + fmt.Sprintf("%d", pc.Port)
+		if _, dup := seen[k]; dup {
+			return
+		}
+		seen[k] = struct{}{}
+		proxiesOut = append(proxiesOut, pc)
+	}
+	// Tier 1: Cloud-index verified AdFreeYT proxies & previously verified ad-free warm nodes.
+	for _, pc := range idxShProxies {
+		addProxy(pc)
+	}
+	for _, n := range probed {
+		if n.Candidate.ProxyURI != "" && (n.AdFreeYT || split.IsNoAdsYouTubeCountry(n.ExitCountryCC)) {
+			addProxy(catalog.ProxyCandidate{
+				URI:         n.Candidate.ProxyURI,
+				Protocol:    strings.ToLower(strings.SplitN(n.Candidate.ID, ":", 2)[0]),
+				Host:        n.Candidate.EntryIP,
+				Port:        n.Candidate.Port,
+				SourceName:  n.Candidate.Source,
+				Trusted:     n.Candidate.IsCustom,
+				AdFreeYT:    n.AdFreeYT,
+				CountryHint: n.ExitCountryCC,
+			})
+		}
+	}
+	// Tier 2: Unmonetized/RU-hinted public feed proxies & warm community cache.
+	for _, pc := range feedShProxies {
+		addProxy(pc)
+	}
+	for _, pc := range e.loadCommunityWarmCandidates(cfg) {
+		addProxy(pc)
+	}
+	// Tier 4: Top fast general VLESS/HY2/Trojan candidates (to catch hidden googleGL=RU EU VPS exits).
+	for _, n := range probed {
+		if n.Candidate.ProxyURI != "" && !strings.EqualFold(n.ExitCountryCC, "RU") {
+			addProxy(catalog.ProxyCandidate{
+				URI:         n.Candidate.ProxyURI,
+				Protocol:    strings.ToLower(strings.SplitN(n.Candidate.ID, ":", 2)[0]),
+				Host:        n.Candidate.EntryIP,
+				Port:        n.Candidate.Port,
+				SourceName:  n.Candidate.Source,
+				Trusted:     n.Candidate.IsCustom,
+				AdFreeYT:    n.AdFreeYT,
+				CountryHint: n.ExitCountryCC,
+			})
+		}
+	}
+	for _, pc := range idxComm {
+		addProxy(pc)
+	}
+	return ovpnOut, proxiesOut
+}
+
+func (e *Engine) reverifyActiveShadowYouTube(ctx context.Context, cfg Config, p *pool.Pool, gw *gateway.Gateway) {
+	if ctx == nil || ctx.Err() != nil || p == nil {
+		return
+	}
+	if !e.ytReverifying.CompareAndSwap(false, true) {
+		return
+	}
+	defer e.ytReverifying.Store(false)
+
+	_, shExit, shCC, _, _, shAF, isSh, shOK := p.YouTubeSlotInfo()
+	if !shOK || !isSh || !shAF {
+		return
+	}
+	tr := &http.Transport{
+		DialContext: func(dCtx context.Context, network, addr string) (net.Conn, error) {
+			return p.DialSlot(dCtx, pool.ShadowSlotIndex, network, addr)
+		},
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   4 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Second,
+	}
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{Timeout: 8 * time.Second, Transport: tr}
+
+	rCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	reachable, adFree, gl := scanner.VerifyWatchNoAdsWithGL(rCtx, hc)
+	cancel()
+	if !reachable {
+		return
+	}
+	if adFree && (gl == "" || split.IsNoAdsYouTubeCountry(gl)) {
+		return
+	}
+	// Confirm Shadow #99 still holds the exact same exit before evicting (avoids racing a newer swap).
+	_, curExit, _, _, _, curAF, curIsSh, curOK := p.YouTubeSlotInfo()
+	if !curOK || !curIsSh || !curAF || curExit != shExit {
+		return
+	}
+	p.ClearShadowYouTube()
+	e.flushYouTubeCutoverState(gw)
+	e.addLog("WARN", "youtube", fmt.Sprintf("Теневой YouTube-слот %s (%s) начал показывать рекламу (GL=%s) — сбрасываем и ищем замену", shExit, shCC, gl))
+	go e.NotifyYouTubeActive("shadow-geo-drift")
+}
+
+func poolSingleSlotDial(p *pool.Pool, slotIdx int) func(context.Context, string, string) (net.Conn, error) {
+	return func(dCtx context.Context, network, address string) (net.Conn, error) {
+		if p == nil {
+			return nil, errors.New("pool nil")
+		}
+		c, err := p.DialSlot(dCtx, slotIdx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		p.BeginStream(slotIdx)
+		return &trackedPoolConn{Conn: c, p: p, slotIdx: slotIdx}, nil
+	}
+}
+
+func (e *Engine) maybePromoteWarpEgressForYouTube(ctx context.Context, cfg Config, p *pool.Pool, probe transport.WarpProbeResult) {
+	if ctx == nil || ctx.Err() != nil || p == nil || !cfg.Routing.YouTubeNoAds {
+		return
+	}
+	if !e.ytWarpProbing.CompareAndSwap(false, true) {
+		return
+	}
+	defer e.ytWarpProbing.Store(false)
+
+	// Step 1: Locate the attached WARP slot and run a lightweight read-only check through it.
+	warpIdx := -1
+	states, _, _, _, _, _ := p.Snapshot()
+	for _, st := range states {
+		if st.Healthy && (st.ExitIP == probe.Endpoint || strings.Contains(strings.ToUpper(st.Proto), "WARP")) {
+			warpIdx = st.Index
+			if st.ExitIP == probe.Endpoint {
+				break
+			}
+		}
+	}
+	if warpIdx < 0 {
+		return
+	}
+	tr := &http.Transport{
+		DialContext: func(dCtx context.Context, network, addr string) (net.Conn, error) {
+			return p.DialSlot(dCtx, warpIdx, network, addr)
+		},
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   4 * time.Second,
+		ResponseHeaderTimeout: 4500 * time.Millisecond,
+	}
+	hc := &http.Client{Timeout: 6 * time.Second, Transport: tr}
+	qCtx, qCancel := context.WithTimeout(ctx, 6*time.Second)
+	reachable, adFree, gl := scanner.VerifyWatchNoAdsWithGL(qCtx, hc)
+	qCancel()
+	tr.CloseIdleConnections()
+	if !reachable || !adFree || gl == "" || !split.IsNoAdsYouTubeCountry(gl) {
+		return
+	}
+
+	// Step 2: Google geolocates this WARP egress as unmonetized (e.g. RU/AL).
+	// Dial a dedicated independent WARP-AWG tunnel so Shadow #99 NEVER aliases the main pool slot!
+	dnsAddrs := parseDNSAddrs(cfg.DNSServers)
+	wgPoolPath := ""
+	if cfg.DataDir != "" {
+		wgPoolPath = filepath.Join(cfg.DataDir, "warp_accounts_pool.json")
+	}
+	regCtx, regCancel := context.WithTimeout(ctx, 8*time.Second)
+	accs := transport.LoadOrRegisterWarpWGAccountPool(regCtx, wgPoolPath, 2, poolNonWarpDial(p, false))
+	regCancel()
+	if len(accs) == 0 {
+		return
+	}
+	acc := accs[len(accs)-1]
+
+	var dedicatedSlot transport.TransportSlot
+	var wProbe transport.WarpProbeResult
+	dCtx, dCancel := context.WithTimeout(ctx, 8*time.Second)
+	if !probe.ViaPool && !transport.IsWarpDirectSkipped(time.Now()) {
+		eps := transport.PrioritizeWarpEndpoints(append([]string{probe.Endpoint}, transport.DefaultWarpAWGEndpoints...), nil)
+		dedicatedSlot, wProbe = transport.ProbeWarpAWG(dCtx, acc, eps, dnsAddrs)
+	} else {
+		dedicatedSlot, wProbe = transport.ProbeWarpAWGViaDialer(dCtx, acc, dnsAddrs, poolNonWarpDial(p, false))
+	}
+	dCancel()
+	if transport.IsNil(dedicatedSlot) || wProbe.Mode != transport.WarpPathAWG {
+		return
+	}
+	vCtx, vCancel := context.WithTimeout(ctx, 10*time.Second)
+	ytLat, kbps, af2, gl2, fullOK := scanner.VerifyTransportSlotYouTubeNoAds(vCtx, dedicatedSlot, "CF")
+	vCancel()
+
+	// Guard against stale background probe completing after pool changed or Stop().
+	e.mu.RLock()
+	stillRunning := e.running && e.pool == p
+	effProf := e.deviceProfile
+	gw := e.gateway
+	e.mu.RUnlock()
+	if !stillRunning {
+		_ = dedicatedSlot.Close()
+		return
+	}
+	bestMain := 0
+	states2, _, _, _, _, _ := p.Snapshot()
+	for _, st := range states2 {
+		if st.Healthy && st.SpeedKbps > bestMain {
+			bestMain = st.SpeedKbps
+		}
+	}
+	hardFloor := shadowCacheHardFloorKbps(effProf)
+	maxPing := maxHealthyAdFreeShadowPingMs(bestMain)
+	if !fullOK || !af2 || gl2 == "" || !split.IsNoAdsYouTubeCountry(gl2) || kbps < hardFloor || ytLat > maxPing {
+		_ = dedicatedSlot.Close()
+		return
+	}
+	e.adoptWarpYouTubeShadow(p, gw, dedicatedSlot, wProbe, ytLat, kbps, gl2, fmt.Sprintf("WARP-egress без рекламы, GL=%s", gl2))
+}
+
+func (e *Engine) tryFallbackWarpYouTubeHunt(
+	ctx context.Context,
+	cfg Config,
+	p *pool.Pool,
+	gw *gateway.Gateway,
+	effProf string,
+	dnsAddrs []netip.Addr,
+	isForce bool,
+) bool {
+	if ctx == nil || ctx.Err() != nil || p == nil {
+		return false
+	}
+	if !cfg.Routing.YouTubeNoAds || !cfg.EnableWarpFastLayer || cfg.MultiHop || cfg.StrictMultiHop || cfg.StrictGoldExitOnly {
+		return false
+	}
+	minWait := int64(600)
+	if cfg.LowRAMMode {
+		minWait = 1200
+	}
+	nowUnix := time.Now().Unix()
+	if !isForce && nowUnix-e.ytWarpProbeLastUnix.Load() < minWait {
+		return false
+	}
+	if !e.ytWarpProbing.CompareAndSwap(false, true) {
+		return false
+	}
+	defer e.ytWarpProbing.Store(false)
+	e.ytWarpProbeLastUnix.Store(nowUnix)
+
+	carriers := selectDiverseEUCarrierSlots(p, 2)
+	if len(carriers) == 0 {
+		return false
+	}
+	wgPoolPath := ""
+	if cfg.DataDir != "" {
+		wgPoolPath = filepath.Join(cfg.DataDir, "warp_accounts_pool.json")
+	}
+	regCtx, regCancel := context.WithTimeout(ctx, 8*time.Second)
+	accs := transport.LoadOrRegisterWarpWGAccountPool(regCtx, wgPoolPath, 2, poolNonWarpDial(p, false))
+	regCancel()
+	if len(accs) == 0 {
+		return false
+	}
+	acc := accs[len(accs)-1]
+
+	bestMain := 0
+	states, _, _, _, _, _ := p.Snapshot()
+	for _, st := range states {
+		if st.Healthy && st.SpeedKbps > bestMain {
+			bestMain = st.SpeedKbps
+		}
+	}
+	hardFloor := shadowCacheHardFloorKbps(effProf)
+	maxPing := maxHealthyAdFreeShadowPingMs(bestMain)
+
+	for _, carrierIdx := range carriers {
+		if ctx.Err() != nil {
+			return false
+		}
+		cCtx, cCancel := context.WithTimeout(ctx, 10*time.Second)
+		wgSlot, wProbe := transport.ProbeWarpAWGViaDialer(cCtx, acc, dnsAddrs, poolSingleSlotDial(p, carrierIdx))
+		cCancel()
+		if wgSlot == nil || wProbe.Mode != transport.WarpPathAWG {
+			continue
+		}
+		vCtx, vCancel := context.WithTimeout(ctx, 10*time.Second)
+		ytLat, kbps, af, gl, ok := scanner.VerifyTransportSlotYouTubeNoAds(vCtx, wgSlot, "CF")
+		vCancel()
+		if ok && af && gl != "" && split.IsNoAdsYouTubeCountry(gl) && kbps >= hardFloor && ytLat <= maxPing {
+			if e.adoptWarpYouTubeShadow(p, gw, wgSlot, wProbe, ytLat, kbps, gl, fmt.Sprintf("WARP-AWG через слот #%d, GL=%s без рекламы", carrierIdx+1, gl)) {
+				return true
+			}
+		}
+		_ = wgSlot.Close()
+	}
+	return false
+}
+
+func (e *Engine) adoptWarpYouTubeShadow(
+	p *pool.Pool,
+	gw *gateway.Gateway,
+	slot transport.TransportSlot,
+	probe transport.WarpProbeResult,
+	ytLat int,
+	kbps int,
+	googleGL string,
+	logLabel string,
+) bool {
+	if p == nil || transport.IsNil(slot) {
+		return false
+	}
+	hostPart, portStr := splitEndpointHostPort(probe.Endpoint)
+	portNum := 2408
+	_, _ = fmt.Sscanf(portStr, "%d", &portNum)
+	ytNode := scanner.ProbedNode{
+		Candidate: catalog.Candidate{
+			ID:           "warp_yt:" + probe.Endpoint,
+			HostName:     hostPart,
+			EntryIP:      hostPart,
+			Port:         portNum,
+			Proto:        slot.ProtocolBadge(),
+			Source:       slot.TransportKind(),
+			CountryShort: googleGL,
+			CountryLong:  fmt.Sprintf("Cloudflare WARP (%s)", googleGL),
+			SpeedBps:     int64(kbps) * 1000,
+		},
+		ExitIP:        probe.Endpoint,
+		ExitCountryCC: googleGL,
+		ExitCountry:   fmt.Sprintf("Cloudflare WARP (%s)", googleGL),
+		TargetPingMs:  ytLat,
+		SpeedKbps:     kbps,
+		AdFreeYT:      true,
+		ProbedAt:      time.Now(),
+		Reputation: scanner.ReputationReport{
+			ExitIP:       probe.Endpoint,
+			Tier:         "FAST",
+			TotalCount:   5,
+			FunctionalOK: true,
+		},
+	}
+	// Guard against stale probe or Stop()/Restart() race before adopting into Shadow #99.
+	e.mu.RLock()
+	stillRunning := e.running && e.pool == p
+	e.mu.RUnlock()
+	if !stillRunning {
+		_ = slot.Close()
+		return false
+	}
+	// Strictly isolated to Shadow #99; never call recordLiveProbedNode or saveShadowYouTubeCache.
+	if !p.AdoptYouTubeTunnel(ytNode, slot) {
+		_ = slot.Close()
+		return false
+	}
+	e.ytLastGeoReverifyUnix.Store(time.Now().Unix())
+	e.ytHuntFailStreak.Store(0)
+	e.flushYouTubeCutoverState(gw)
+	e.addLog("INFO", "youtube", fmt.Sprintf("YouTube пул (%s): %s • %d кбит/с • %d мс", logLabel, probe.Endpoint, kbps, ytLat))
+	return true
+}
+
+func selectDiverseEUCarrierSlots(p *pool.Pool, limit int) []int {
+	if p == nil || limit <= 0 {
+		return nil
+	}
+	euSet := map[string]bool{
+		"FI": true, "SE": true, "NL": true, "DE": true, "PL": true, "HR": true,
+		"LV": true, "LT": true, "EE": true, "NO": true, "FR": true, "GB": true,
+		"CH": true, "CZ": true, "AT": true, "RO": true, "BG": true,
+	}
+	nonWarp := p.OrderedNonWarpHealthySlots()
+	states, _, _, _, _, _ := p.Snapshot()
+	stateByIdx := make(map[int]pool.SlotState, len(states))
+	for _, st := range states {
+		stateByIdx[st.Index] = st
+	}
+	var euPick, otherPick []int
+	usedCC := make(map[string]bool, limit*2)
+	for _, idx := range nonWarp {
+		st, ok := stateByIdx[idx]
+		if !ok || !st.Healthy {
+			continue
+		}
+		cc := strings.ToUpper(strings.TrimSpace(st.CountryCode))
+		if cc == "RU" || usedCC[cc] {
+			continue
+		}
+		if euSet[cc] {
+			euPick = append(euPick, idx)
+			usedCC[cc] = true
+		} else {
+			otherPick = append(otherPick, idx)
+		}
+	}
+	out := append(euPick, otherPick...)
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
 }
 
 func splitEndpointHostPort(ep string) (string, string) {
@@ -4870,7 +6367,7 @@ func (e *Engine) ExportSanitizedDiagnostics() map[string]any {
 		"whitelistLadder":  cfg.WhitelistLadderEnabled,
 		"whitelistStage":   e.WhitelistStage(),
 		"antiAiPadding":    cfg.AntiAIPadding,
-		"antiAiActive":     e.antiAI != nil && e.antiAI.Active(),
+		"antiAiActive":     e.IsAntiAIActive(),
 		"primarySlot":      primarySlot,
 		"healthySlots":     healthySlots,
 		"activeAdaptation": adaptSummary,

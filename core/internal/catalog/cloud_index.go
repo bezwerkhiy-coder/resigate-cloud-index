@@ -27,12 +27,17 @@ const (
 
 	// DefaultIndexPublicKeyHex is the compiled-in verifying key for official/CI index snapshots.
 	DefaultIndexPublicKeyHex = "3fd88f7b7446acf12d1ec8b37109a68159a82a23195dc9f2d2b3a7963fa9ab4f"
+
+	// CloudIndexSoftStaleGrace allows a cryptographically verified Ed25519 snapshot up to 12h past
+	// ExpiresAtUnix as a fallback when no fresher mirror responds (avoids seeding 3-day-dead relays).
+	CloudIndexSoftStaleGrace = 12 * time.Hour
 )
 
-// DefaultIndexURLs lists the signed cloud index mirrors updated every 30 minutes via GitHub Actions.
+// DefaultIndexURLs lists the signed cloud index mirrors updated via GitHub Actions.
+// raw.githubusercontent.com is tried first because jsDelivr aggressively caches mutable branch tags.
 var DefaultIndexURLs = []string{
-	"https://cdn.jsdelivr.net/gh/bezwerkhiy-coder/resigate-cloud-index@index-data/index_v1.json.gz",
 	"https://raw.githubusercontent.com/bezwerkhiy-coder/resigate-cloud-index/index-data/index_v1.json.gz",
+	"https://cdn.jsdelivr.net/gh/bezwerkhiy-coder/resigate-cloud-index@index-data/index_v1.json.gz",
 }
 
 // DefaultRUBypassPackages lists verified Russian banking, payment, telecom, state, and media Android packages.
@@ -113,15 +118,26 @@ type IndexNode struct {
 	URI           string `json:"uri,omitempty"` // optional community L4 URI (vless:// / hy2:// / webtunnel://)
 }
 
+// IndexCatalogSummary publishes aggregate raw/supported catalog volumes observed during CI generation.
+type IndexCatalogSummary struct {
+	RawVLESS      int `json:"rawVless,omitempty"`
+	RawHysteria2  int `json:"rawHysteria2,omitempty"`
+	RawTrojan     int `json:"rawTrojan,omitempty"`
+	RawStandard   int `json:"rawStandard,omitempty"`
+	WarpEndpoints int `json:"warpEndpoints,omitempty"`
+}
+
 // SignedIndexV1 is the compact Ed25519-signed index distributed via CLI, GitHub Actions, or Cloudflare KV/Workers.
 type SignedIndexV1 struct {
-	Version          int         `json:"version"`
-	GeneratedAtUnix  int64       `json:"generatedAtUnix"`
-	ExpiresAtUnix    int64       `json:"expiresAtUnix"`
-	Nodes            []IndexNode `json:"nodes"`
-	RUBypassPackages []string    `json:"ruBypassPackages,omitempty"`
-	RUBypassPrefixes []string    `json:"ruBypassPrefixes,omitempty"`
-	SignatureBase64  string      `json:"signature"`
+	Version          int                  `json:"version"`
+	GeneratedAtUnix  int64                `json:"generatedAtUnix"`
+	ExpiresAtUnix    int64                `json:"expiresAtUnix"`
+	Nodes            []IndexNode          `json:"nodes"`
+	RUBypassPackages []string             `json:"ruBypassPackages,omitempty"`
+	RUBypassPrefixes []string             `json:"ruBypassPrefixes,omitempty"`
+	WarpEndpoints    []string             `json:"warpEndpoints,omitempty"`
+	CatalogSummary   *IndexCatalogSummary `json:"catalogSummary,omitempty"`
+	SignatureBase64  string               `json:"signature"`
 }
 
 // RUBypassConfig merges built-in Russian banking/state package lists with signed index updates.
@@ -293,42 +309,48 @@ func MarshalSignedIndexGzip(idx *SignedIndexV1) ([]byte, error) {
 }
 
 // VerifyAndDecodeIndex parses JSON or gzipped JSON bytes, verifies Ed25519 signature against pubKeys,
-// and enforces the ExpiresAtUnix lifetime check against nowUnix.
+// and strictly enforces the ExpiresAtUnix lifetime check against nowUnix.
 func VerifyAndDecodeIndex(raw []byte, pubKeys []ed25519.PublicKey, nowUnix int64) (*SignedIndexV1, error) {
+	idx, _, err := VerifyAndDecodeIndexWithGrace(raw, pubKeys, nowUnix, 0)
+	return idx, err
+}
+
+// VerifyAndDecodeIndexWithGrace parses JSON or gzipped JSON bytes, ALWAYS strictly verifies the Ed25519
+// signature first, and optionally allows an expired snapshot up to maxStaleGrace past ExpiresAtUnix
+// (returning stale=true when the grace window was used).
+func VerifyAndDecodeIndexWithGrace(raw []byte, pubKeys []ed25519.PublicKey, nowUnix int64, maxStaleGrace time.Duration) (*SignedIndexV1, bool, error) {
 	if len(raw) == 0 {
-		return nil, errors.New("cloud index: empty payload")
+		return nil, false, errors.New("cloud index: empty payload")
 	}
 	data := raw
 	if len(raw) >= 2 && raw[0] == 0x1F && raw[1] == 0x8B {
 		gr, err := gzip.NewReader(bytes.NewReader(raw))
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		var dec []byte
 		dec, err = io.ReadAll(io.LimitReader(gr, 4<<20))
 		_ = gr.Close()
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		data = dec
 	}
 	var idx SignedIndexV1
 	if err := json.Unmarshal(data, &idx); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if idx.Version != IndexVersion1 {
-		return nil, errors.New("cloud index: unsupported version")
+		return nil, false, errors.New("cloud index: unsupported version")
 	}
-	if idx.ExpiresAtUnix <= 0 || nowUnix > idx.ExpiresAtUnix {
-		return nil, errors.New("cloud index: snapshot expired")
-	}
+	// Always verify Ed25519 authenticity BEFORE checking soft-stale grace!
 	sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(idx.SignatureBase64))
 	if err != nil || len(sig) != ed25519.SignatureSize {
-		return nil, errors.New("cloud index: malformed signature")
+		return nil, false, errors.New("cloud index: malformed signature")
 	}
 	payload, err := canonicalPayloadBytes(&idx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	validSig := false
 	for _, pk := range pubKeys {
@@ -338,9 +360,18 @@ func VerifyAndDecodeIndex(raw []byte, pubKeys []ed25519.PublicKey, nowUnix int64
 		}
 	}
 	if !validSig {
-		return nil, errors.New("cloud index: Ed25519 signature verification failed")
+		return nil, false, errors.New("cloud index: Ed25519 signature verification failed")
 	}
-	return &idx, nil
+	if idx.ExpiresAtUnix <= 0 {
+		return nil, false, errors.New("cloud index: snapshot expired")
+	}
+	if nowUnix <= idx.ExpiresAtUnix {
+		return &idx, false, nil
+	}
+	if maxStaleGrace > 0 && nowUnix <= idx.ExpiresAtUnix+int64(maxStaleGrace.Seconds()) {
+		return &idx, true, nil
+	}
+	return nil, false, errors.New("cloud index: snapshot expired")
 }
 
 // CandidatesFromIndex filters and reconstructs OpenVPN/SoftEther Candidate entries from a verified index.
@@ -353,7 +384,7 @@ func CandidatesFromIndex(idx *SignedIndexV1, opts FilterOptions, bl *Blacklist) 
 	out := make([]Candidate, 0, len(idx.Nodes))
 
 	for _, n := range idx.Nodes {
-		if n.URI != "" && (n.TransportKind == "vless_xhttp" || n.TransportKind == "hysteria2" || n.TransportKind == "webtunnel") {
+		if n.URI != "" && (n.TransportKind == "vless_xhttp" || n.TransportKind == "hysteria2" || n.TransportKind == "webtunnel" || n.TransportKind == "trojan") {
 			continue // handled as L4/community URIs by Pool
 		}
 		cc := strings.ToUpper(strings.TrimSpace(n.CC))
@@ -426,6 +457,17 @@ func strconvItoaSafe(v int) string {
 // LoadSignedIndex attempts to load and verify SignedIndexV1 from explicit local file, configured HTTPS URLs,
 // or previously cached DataDir snapshot, returning the verified index and its source description.
 func LoadSignedIndex(ctx context.Context, opts FilterOptions, cachePath string) (*SignedIndexV1, string, error) {
+	return LoadSignedIndexWithDialer(ctx, opts, cachePath, nil)
+}
+
+// LoadSignedIndexWithDialer extends LoadSignedIndex with an optional custom dialer (e.g. active VPN pool)
+// and a bounded Ed25519-verified soft-stale fallback (up to CloudIndexSoftStaleGrace) when no fresh mirror answers.
+func LoadSignedIndexWithDialer(
+	ctx context.Context,
+	opts FilterOptions,
+	cachePath string,
+	dialFn func(context.Context, string, string) (net.Conn, error),
+) (*SignedIndexV1, string, error) {
 	pubKeys := make([]ed25519.PublicKey, 0, 2)
 	if strings.TrimSpace(opts.IndexPublicKeyHex) != "" {
 		if pk, err := ParseEd25519PublicKeyHex(opts.IndexPublicKeyHex); err == nil {
@@ -442,53 +484,119 @@ func LoadSignedIndex(ctx context.Context, opts FilterOptions, cachePath string) 
 		indexURLs = DefaultIndexURLs
 	}
 
+	var staleIdx *SignedIndexV1
+	var staleRaw []byte
+	var staleSrc string
+	recordStale := func(cand *SignedIndexV1, raw []byte, src string) {
+		if cand == nil {
+			return
+		}
+		if staleIdx == nil || cand.GeneratedAtUnix > staleIdx.GeneratedAtUnix {
+			staleIdx = cand
+			staleRaw = raw
+			staleSrc = src
+		}
+	}
+
 	// 1. Explicit local index file (e.g. CLI generator output or offline bundle)
 	if p := strings.TrimSpace(opts.IndexPath); p != "" {
 		if raw, err := os.ReadFile(p); err == nil {
-			if idx, verr := VerifyAndDecodeIndex(raw, pubKeys, nowUnix); verr == nil {
-				UpdateRUBypassFromIndex(idx)
-				persistCachedIndex(cachePath, raw)
-				return idx, "local_index:" + filepath.Base(p), nil
+			if idx, stale, verr := VerifyAndDecodeIndexWithGrace(raw, pubKeys, nowUnix, CloudIndexSoftStaleGrace); verr == nil {
+				if !stale {
+					UpdateRUBypassFromIndex(idx)
+					persistCachedIndex(cachePath, raw)
+					return idx, "local_index:" + filepath.Base(p), nil
+				}
+				recordStale(idx, raw, "local_index:"+filepath.Base(p))
 			}
 		}
 	}
 
-	// 2. Cached valid signed index (non-expired)
+	// 2. Cached valid signed index (non-expired, or record soft-stale fallback while trying network mirrors)
 	if cachePath != "" {
 		if raw, err := os.ReadFile(cachePath); err == nil {
-			if idx, verr := VerifyAndDecodeIndex(raw, pubKeys, nowUnix); verr == nil {
-				UpdateRUBypassFromIndex(idx)
-				// Refresh from HTTPS if age > 20m, otherwise return immediately (<2ms)!
-				if len(indexURLs) == 0 || nowUnix-idx.GeneratedAtUnix < 20*60 {
+			if idx, stale, verr := VerifyAndDecodeIndexWithGrace(raw, pubKeys, nowUnix, CloudIndexSoftStaleGrace); verr == nil {
+				if !stale {
+					UpdateRUBypassFromIndex(idx)
+					// Refresh from HTTPS if age > 20m, otherwise return immediately (<2ms)!
+					if len(indexURLs) == 0 || nowUnix-idx.GeneratedAtUnix < 20*60 {
+						return idx, "cached_index", nil
+					}
+					if netIdx, netSrc, _, _ := fetchSignedIndexHTTP(ctx, indexURLs, pubKeys, nowUnix, cachePath, dialFn); netIdx != nil {
+						return netIdx, netSrc, nil
+					}
 					return idx, "cached_index", nil
 				}
-				// Even if stale (>20m), try quick network fetch below and keep cached idx as fallback
-				if netIdx, netSrc, _ := fetchSignedIndexHTTP(ctx, indexURLs, pubKeys, nowUnix, cachePath); netIdx != nil {
-					return netIdx, netSrc, nil
-				}
-				return idx, "cached_index", nil
+				recordStale(idx, raw, "cached_index")
 			}
 		}
 	}
 
-	// 3. Configured or default HTTPS mirrors
+	// 3. Configured or default HTTPS mirrors (strict fresh preferred; newest valid soft-stale retained as fallback)
+	var lastErr error
 	if len(indexURLs) > 0 {
-		if netIdx, netSrc, err := fetchSignedIndexHTTP(ctx, indexURLs, pubKeys, nowUnix, cachePath); netIdx != nil {
+		netIdx, netSrc, netStale, err := fetchSignedIndexHTTP(ctx, indexURLs, pubKeys, nowUnix, cachePath, dialFn)
+		if netIdx != nil {
 			return netIdx, netSrc, nil
-		} else if err != nil {
-			return nil, "", err
 		}
+		if netStale.idx != nil {
+			recordStale(netStale.idx, netStale.raw, netStale.src)
+		}
+		lastErr = err
+	}
+
+	if staleIdx != nil {
+		UpdateRUBypassFromIndex(staleIdx)
+		if len(staleRaw) > 0 && staleSrc != "cached_index" {
+			persistCachedIndex(cachePath, staleRaw)
+		}
+		return staleIdx, staleSrc + " [soft-stale]", nil
+	}
+	if lastErr != nil {
+		return nil, "", lastErr
 	}
 	return nil, "", errors.New("cloud index: no valid signed index available")
 }
 
-func fetchSignedIndexHTTP(ctx context.Context, urls []string, pubKeys []ed25519.PublicKey, nowUnix int64, cachePath string) (*SignedIndexV1, string, error) {
+type staleIndexCandidate struct {
+	idx *SignedIndexV1
+	raw []byte
+	src string
+}
+
+func fetchSignedIndexHTTP(
+	ctx context.Context,
+	urls []string,
+	pubKeys []ed25519.PublicKey,
+	nowUnix int64,
+	cachePath string,
+	dialFn func(context.Context, string, string) (net.Conn, error),
+) (*SignedIndexV1, string, staleIndexCandidate, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	hc := &http.Client{Timeout: 3500 * time.Millisecond}
+	reqTimeout := 3500 * time.Millisecond
+	if dialFn != nil {
+		reqTimeout = 5500 * time.Millisecond
+	}
+	tr := &http.Transport{
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   3 * time.Second,
+		ResponseHeaderTimeout: reqTimeout,
+	}
+	if dialFn != nil {
+		tr.DialContext = dialFn
+	}
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{Timeout: reqTimeout, Transport: tr}
+
 	var lastErr error
+	var bestStale staleIndexCandidate
 	for _, rawURL := range urls {
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
+		}
 		u := strings.TrimSpace(rawURL)
 		if !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://") {
 			continue
@@ -498,6 +606,7 @@ func fetchSignedIndexHTTP(ctx context.Context, urls []string, pubKeys []ed25519.
 			lastErr = err
 			continue
 		}
+		req.Header.Set("Cache-Control", "no-cache")
 		resp, err := hc.Do(req)
 		if err != nil {
 			lastErr = err
@@ -513,16 +622,23 @@ func fetchSignedIndexHTTP(ctx context.Context, urls []string, pubKeys []ed25519.
 			}
 			continue
 		}
-		idx, verr := VerifyAndDecodeIndex(body, pubKeys, nowUnix)
+		idx, stale, verr := VerifyAndDecodeIndexWithGrace(body, pubKeys, nowUnix, CloudIndexSoftStaleGrace)
 		if verr != nil {
 			lastErr = verr
 			continue
 		}
+		if stale {
+			if bestStale.idx == nil || idx.GeneratedAtUnix > bestStale.idx.GeneratedAtUnix {
+				bestStale = staleIndexCandidate{idx: idx, raw: body, src: u}
+			}
+			lastErr = errors.New("cloud index: snapshot expired")
+			continue
+		}
 		UpdateRUBypassFromIndex(idx)
 		persistCachedIndex(cachePath, body)
-		return idx, u, nil
+		return idx, u, bestStale, nil
 	}
-	return nil, "", lastErr
+	return nil, "", bestStale, lastErr
 }
 
 func persistCachedIndex(cachePath string, raw []byte) {

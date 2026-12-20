@@ -51,6 +51,7 @@ type VlessConfig struct {
 	PublicKey     [32]byte
 	ShortID       []byte
 	TransportType string // xhttp | tcp | ws | grpc | httpupgrade
+	Mode          string // "" | auto | stream-one | stream-up | packet-up (for xhttp)
 	Path          string
 	ServiceName   string
 	HostHeader    string
@@ -173,6 +174,7 @@ func ParseVlessURI(raw string) (*VlessConfig, error) {
 		Security:      sec,
 		Flow:          strings.TrimSpace(q.Get("flow")),
 		TransportType: tt,
+		Mode:          strings.ToLower(strings.TrimSpace(q.Get("mode"))),
 		Path:          path,
 		ServiceName:   svcName,
 		HostHeader:    strings.TrimSpace(q.Get("host")),
@@ -308,15 +310,37 @@ type VlessXHTTPSlot struct {
 	id        uint64
 	cfg       *VlessConfig
 	endpoint  string
+	sessCache utls.ClientSessionCache
 	h2Mu      sync.Mutex
-	h2Conn    *http2.ClientConn
-	h2Raw     net.Conn
+	h2Conns   []*http2.ClientConn
+	h2Raws    []net.Conn
+	h2Next    atomic.Uint32
 	txBytes   atomic.Uint64
 	rxBytes   atomic.Uint64
 	powerIdle atomic.Bool
 	alive     atomic.Bool
 	doneCh    chan struct{}
 	closeOnce sync.Once
+}
+
+var vlessH2PoolSize atomic.Int32
+
+// SetVlessH2PoolSize tunes the per-slot HTTP/2 connection pool size (2 on LowRAM/LTE, 3 on Wi-Fi).
+func SetVlessH2PoolSize(n int) {
+	if n < 1 {
+		n = 1
+	}
+	if n > 4 {
+		n = 4
+	}
+	vlessH2PoolSize.Store(int32(n))
+}
+
+func currentVlessH2PoolSize() int {
+	if n := int(vlessH2PoolSize.Load()); n > 0 {
+		return n
+	}
+	return 2
 }
 
 // NewVlessXHTTPSlot validates cfg and prepares an L4 plugin TransportSlot ready for gateway/pool dialing.
@@ -326,10 +350,11 @@ func NewVlessXHTTPSlot(cfg *VlessConfig) (*VlessXHTTPSlot, error) {
 	}
 	ep := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
 	s := &VlessXHTTPSlot{
-		id:       NextSlotID(),
-		cfg:      cfg,
-		endpoint: ep,
-		doneCh:   make(chan struct{}),
+		id:        NextSlotID(),
+		cfg:       cfg,
+		endpoint:  ep,
+		sessCache: utls.NewLRUClientSessionCache(64),
+		doneCh:    make(chan struct{}),
 	}
 	s.alive.Store(true)
 	return s, nil
@@ -398,18 +423,45 @@ func (v *VlessXHTTPSlot) dialSecuredBaseWithRaw(ctx context.Context) (net.Conn, 
 	} else if v.cfg.TransportType == "grpc" {
 		alpn = []string{"h2"}
 	}
-	uc, err := dialUTLSWithALPN(raw, &utls.Config{
-		ServerName:         v.cfg.SNI,
-		NextProtos:         alpn,
-		InsecureSkipVerify: v.cfg.AllowInsecure,
-	}, selectUTLSFingerprint(v.cfg.Fingerprint), alpn)
+	dialTLSOnce := func(tcpConn net.Conn, frag bool) (*utls.UConn, error) {
+		var wire net.Conn = tcpConn
+		if frag {
+			wire = &tlsFragmentConn{Conn: tcpConn}
+		}
+		uc, uerr := dialUTLSWithALPN(wire, &utls.Config{
+			ServerName:                         v.cfg.SNI,
+			NextProtos:                         alpn,
+			InsecureSkipVerify:                 v.cfg.AllowInsecure,
+			ClientSessionCache:                 v.sessCache,
+			PreferSkipResumptionOnNilExtension: true,
+		}, selectUTLSFingerprint(v.cfg.Fingerprint), alpn)
+		if uerr != nil {
+			return nil, uerr
+		}
+		if herr := uc.HandshakeContext(ctx); herr != nil {
+			return nil, herr
+		}
+		return uc, nil
+	}
+	uc, err := dialTLSOnce(raw, false)
 	if err != nil {
 		_ = raw.Close()
-		return nil, nil, err
-	}
-	if err := uc.HandshakeContext(ctx); err != nil {
-		_ = raw.Close()
-		return nil, nil, err
+		// Zero-overhead fallback: retry once with ClientHello fragmentation if plain TLS hit SNI DPI reset/EOF.
+		if ctx.Err() == nil && isLikelyDPIHandshakeReset(err) {
+			raw2, derr2 := d.DialContext(ctx, "tcp", v.endpoint)
+			if derr2 != nil {
+				return nil, nil, err
+			}
+			uc2, uerr2 := dialTLSOnce(raw2, true)
+			if uerr2 != nil {
+				_ = raw2.Close()
+				return nil, nil, uerr2
+			}
+			raw = raw2
+			uc = uc2
+		} else {
+			return nil, nil, err
+		}
 	}
 	if isVisionFlow(v.cfg.Flow) && uc.ConnectionState().Version != utls.VersionTLS13 {
 		_ = uc.Close()
@@ -419,6 +471,14 @@ func (v *VlessXHTTPSlot) dialSecuredBaseWithRaw(ctx context.Context) (net.Conn, 
 }
 
 func dialUTLSWithALPN(raw net.Conn, cfg *utls.Config, fp utls.ClientHelloID, alpn []string) (*utls.UConn, error) {
+	safeCfg := cfg
+	if safeCfg != nil {
+		cp := safeCfg.Clone()
+		// HelloCustom presets built from UTLSIdToSpec omit PreSharedKeyExtension; without this flag,
+		// a cached TLS 1.3 session ticket panics inside uTLS initPskExt on connection #2.
+		cp.PreferSkipResumptionOnNilExtension = true
+		safeCfg = cp
+	}
 	if len(alpn) > 0 && fp != utls.HelloRandomized {
 		if spec, err := utls.UTLSIdToSpec(fp); err == nil {
 			for _, ext := range spec.Extensions {
@@ -426,13 +486,13 @@ func dialUTLSWithALPN(raw net.Conn, cfg *utls.Config, fp utls.ClientHelloID, alp
 					alpnExt.AlpnProtocols = append([]string(nil), alpn...)
 				}
 			}
-			uc := utls.UClient(raw, cfg, utls.HelloCustom)
+			uc := utls.UClient(raw, safeCfg, utls.HelloCustom)
 			if err := uc.ApplyPreset(&spec); err == nil {
 				return uc, nil
 			}
 		}
 	}
-	return utls.UClient(raw, cfg, fp), nil
+	return utls.UClient(raw, safeCfg, fp), nil
 }
 
 // dialRealityTLS executes the authentic XTLS REALITY TLS 1.3 ClientHello handshake:
@@ -487,9 +547,10 @@ func (v *VlessXHTTPSlot) dialRealityTLS(ctx context.Context, raw net.Conn) (net.
 	copy(hello.Raw[39:71], hello.SessionId) // Zero SessionId inside Raw BEFORE AEAD AAD computation
 
 	// ClientHello SessionId plaintext (16 bytes): [ver_major, ver_minor, ver_patch, 0, unix_u32_be, shortId[0..8]]
-	hello.SessionId[0] = 1
-	hello.SessionId[1] = 8
-	hello.SessionId[2] = 24
+	// Advertise modern Xray CalVer 25.3.6 so servers enforcing minClientVer >= 24.x/25.x accept the handshake.
+	hello.SessionId[0] = 25
+	hello.SessionId[1] = 3
+	hello.SessionId[2] = 6
 	hello.SessionId[3] = 0
 	binary.BigEndian.PutUint32(hello.SessionId[4:8], uint32(time.Now().Unix()))
 	sid := v.cfg.ShortID
@@ -597,15 +658,17 @@ func (v *VlessXHTTPSlot) DialContext(ctx context.Context, network, address strin
 	var stream net.Conn
 	switch v.cfg.TransportType {
 	case "ws":
-		stream, err = v.openWSStream(base, reqHdr)
+		stream, err = v.openWSStream(ctx, base, reqHdr)
 	case "httpupgrade":
-		stream, err = v.openHTTPUpgradeStream(base, reqHdr)
+		stream, err = v.openHTTPUpgradeStream(ctx, base, reqHdr)
 	default:
 		if isVisionFlow(v.cfg.Flow) {
 			vc := newVisionConn(base, rawTCP, v.cfg.UUID, reqHdr)
 			return &countedConn{Conn: vc, tx: &v.txBytes, rx: &v.rxBytes}, nil
 		}
+		stopW := bindConnContextDeadline(ctx, base, 5*time.Second)
 		_, err = base.Write(reqHdr)
+		stopW()
 		stream = &vlessRespConn{Conn: base}
 	}
 	if err != nil {
@@ -617,15 +680,25 @@ func (v *VlessXHTTPSlot) DialContext(ctx context.Context, network, address strin
 }
 
 func (v *VlessXHTTPSlot) getOrDialH2Client(ctx context.Context) (*http2.ClientConn, error) {
+	poolSz := currentVlessH2PoolSize()
+	slotIdx := int(v.h2Next.Add(1)-1) % poolSz
+
 	v.h2Mu.Lock()
-	if v.h2Conn != nil && v.h2Conn.CanTakeNewRequest() {
-		cc := v.h2Conn
+	if len(v.h2Conns) < poolSz {
+		oldConns := v.h2Conns
+		oldRaws := v.h2Raws
+		v.h2Conns = make([]*http2.ClientConn, poolSz)
+		v.h2Raws = make([]net.Conn, poolSz)
+		copy(v.h2Conns, oldConns)
+		copy(v.h2Raws, oldRaws)
+	}
+	if cc := v.h2Conns[slotIdx]; cc != nil && cc.CanTakeNewRequest() {
 		v.h2Mu.Unlock()
 		return cc, nil
 	}
-	oldRaw := v.h2Raw
-	v.h2Conn = nil
-	v.h2Raw = nil
+	oldRaw := v.h2Raws[slotIdx]
+	v.h2Conns[slotIdx] = nil
+	v.h2Raws[slotIdx] = nil
 	v.h2Mu.Unlock()
 	if oldRaw != nil {
 		_ = oldRaw.Close()
@@ -648,62 +721,299 @@ func (v *VlessXHTTPSlot) getOrDialH2Client(ctx context.Context) (*http2.ClientCo
 		_ = base.Close()
 		return nil, net.ErrClosed
 	}
-	if v.h2Conn != nil && v.h2Conn.CanTakeNewRequest() {
-		existing := v.h2Conn
+	if slotIdx < len(v.h2Conns) && v.h2Conns[slotIdx] != nil && v.h2Conns[slotIdx].CanTakeNewRequest() {
+		existing := v.h2Conns[slotIdx]
 		v.h2Mu.Unlock()
 		_ = base.Close()
 		return existing, nil
 	}
-	if v.h2Raw != nil {
-		_ = v.h2Raw.Close()
+	if slotIdx < len(v.h2Raws) && v.h2Raws[slotIdx] != nil {
+		_ = v.h2Raws[slotIdx].Close()
 	}
-	v.h2Conn = cc
-	v.h2Raw = base
+	if slotIdx < len(v.h2Conns) {
+		v.h2Conns[slotIdx] = cc
+		v.h2Raws[slotIdx] = base
+	}
 	v.h2Mu.Unlock()
 	return cc, nil
 }
 
+type xhttpStatusError struct {
+	stage  string
+	status int
+}
+
+func (e *xhttpStatusError) Error() string {
+	return fmt.Sprintf("xhttp %s status %d", e.stage, e.status)
+}
+
+func (e *xhttpStatusError) shouldFallbackToStreamOne() bool {
+	return e != nil && (e.status == http.StatusRequestEntityTooLarge ||
+		e.status == http.StatusMethodNotAllowed ||
+		e.status == http.StatusNotFound ||
+		e.status == http.StatusBadRequest)
+}
+
+func splitXHTTPPathAndQuery(rawPath string) (string, string) {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return "/", ""
+	}
+	query := ""
+	if qIdx := strings.IndexByte(p, '?'); qIdx >= 0 {
+		query = p[qIdx+1:]
+		p = p[:qIdx]
+	}
+	if p == "" {
+		p = "/"
+	} else if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return p, query
+}
+
+func buildXHTTPURL(host, path, extraQuery, xPadding string) string {
+	q := "x_padding=" + xPadding
+	if extraQuery != "" {
+		q = extraQuery + "&" + q
+	}
+	return "https://" + host + path + "?" + q
+}
+
 func (v *VlessXHTTPSlot) openXHTTPStream(ctx context.Context, initialPayload []byte) (net.Conn, error) {
+	if v.cfg.Mode == "packet-up" {
+		conn, err := v.openXHTTPPacketUpStream(ctx, initialPayload)
+		if err == nil {
+			return conn, nil
+		}
+		var stErr *xhttpStatusError
+		if errors.As(err, &stErr) && stErr.shouldFallbackToStreamOne() && ctx.Err() == nil {
+			// Server or reverse proxy rejected packet-up (e.g. HTTP 413/405/404) — transparently
+			// retry once in XHTTP stream-one mode on the same H2 session.
+			if fallbackConn, fbErr := v.openXHTTPStreamOne(ctx, initialPayload); fbErr == nil {
+				return fallbackConn, nil
+			}
+		}
+		return nil, err
+	}
+	return v.openXHTTPStreamOne(ctx, initialPayload)
+}
+
+func (v *VlessXHTTPSlot) openXHTTPStreamOne(ctx context.Context, initialPayload []byte) (net.Conn, error) {
 	cc, err := v.getOrDialH2Client(ctx)
 	if err != nil {
 		return nil, err
 	}
 	pr, pw := io.Pipe()
-	urlStr := "https://" + v.cfg.HostHeader + v.cfg.Path
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, urlStr, io.MultiReader(bytes.NewReader(initialPayload), pr))
+	basePath, baseQuery := splitXHTTPPathAndQuery(v.cfg.Path)
+	pad := randomASCIIPadding(120, 220)
+	urlStr := buildXHTTPURL(v.cfg.HostHeader, basePath, baseQuery, pad)
+	ctxSess, cancelSess := context.WithCancel(context.Background())
+	stopDial := func() bool { return false }
+	if ctx != nil {
+		stopDial = context.AfterFunc(ctx, cancelSess)
+	}
+	req, err := http.NewRequestWithContext(ctxSess, http.MethodPost, urlStr, io.MultiReader(bytes.NewReader(initialPayload), pr))
 	if err != nil {
+		stopDial()
+		cancelSess()
 		_ = pw.Close()
 		return nil, err
 	}
 	req.Host = v.cfg.HostHeader
 	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("X-Padding", randomASCIIPadding(16, 48))
+	req.Header.Set("Referer", urlStr)
+	req.Header.Set("X-Padding", pad)
 
 	resp, err := cc.RoundTrip(req)
+	stopDial()
 	if err != nil {
+		cancelSess()
 		_ = pw.Close()
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_ = resp.Body.Close()
+		cancelSess()
 		_ = pw.Close()
-		return nil, fmt.Errorf("xhttp status %d", resp.StatusCode)
+		return nil, &xhttpStatusError{stage: "stream-one", status: resp.StatusCode}
 	}
-	return &vlessRespConn{Conn: &rwPipeConn{r: resp.Body, w: pw, addrStr: v.endpoint}}, nil
+	return &vlessRespConn{Conn: &rwPipeConn{r: resp.Body, w: pw, addrStr: v.endpoint, onClose: cancelSess}}, nil
 }
 
-// EncodeGRPCHunkFrame wraps raw payload bytes into a gRPC length-prefixed Gun/Tun protobuf Hunk (field 1 bytes).
-func EncodeGRPCHunkFrame(payload []byte) []byte {
+// openXHTTPPacketUpStream implements Xray XHTTP mode=packet-up (GET downstream + sequential numbered POST
+// uploads with standard 120..220 B x_padding query/Referer metadata), enabling VLESS through Cloudflare CDN
+// and reverse proxies that reject streaming POST bodies.
+func (v *VlessXHTTPSlot) openXHTTPPacketUpStream(ctx context.Context, initialPayload []byte) (net.Conn, error) {
+	cc, err := v.getOrDialH2Client(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var sidBytes [16]byte
+	_, _ = rand.Read(sidBytes[:])
+	sidBytes[6] = (sidBytes[6] & 0x0f) | 0x40
+	sidBytes[8] = (sidBytes[8] & 0x3f) | 0x80
+	sessionID := fmt.Sprintf("%x-%x-%x-%x-%x", sidBytes[0:4], sidBytes[4:6], sidBytes[6:8], sidBytes[8:10], sidBytes[10:16])
+
+	cleanPath, baseQuery := splitXHTTPPathAndQuery(v.cfg.Path)
+	basePath := strings.TrimRight(cleanPath, "/")
+	downPad := randomASCIIPadding(120, 220)
+	downURL := buildXHTTPURL(v.cfg.HostHeader, basePath+"/"+sessionID, baseQuery, downPad)
+	ctxSess, cancelSess := context.WithCancel(context.Background())
+	stopDial := func() bool { return false }
+	if ctx != nil {
+		stopDial = context.AfterFunc(ctx, cancelSess)
+	}
+
+	// Launch GET downstream concurrently so Xray upserts the session without deadlocking buffering CDNs.
+	type getOutcome struct {
+		resp *http.Response
+		err  error
+	}
+	getCh := make(chan getOutcome, 1)
+	var getMu sync.Mutex
+	var getAborted bool
+	getReq, err := http.NewRequestWithContext(ctxSess, http.MethodGet, downURL, nil)
+	if err != nil {
+		stopDial()
+		cancelSess()
+		return nil, err
+	}
+	getReq.Host = v.cfg.HostHeader
+	getReq.Header.Set("Referer", downURL)
+	getReq.Header.Set("X-Padding", downPad)
+	go func() {
+		r, rerr := cc.RoundTrip(getReq)
+		getMu.Lock()
+		if getAborted {
+			getMu.Unlock()
+			if r != nil && r.Body != nil {
+				_ = r.Body.Close()
+			}
+			return
+		}
+		getCh <- getOutcome{resp: r, err: rerr}
+		getMu.Unlock()
+	}()
+	abortGet := func() {
+		getMu.Lock()
+		getAborted = true
+		select {
+		case gr := <-getCh:
+			if gr.resp != nil && gr.resp.Body != nil {
+				_ = gr.resp.Body.Close()
+			}
+		default:
+		}
+		getMu.Unlock()
+		cancelSess()
+	}
+
+	// Send numbered POST chunks (starting with seq=0 initial VLESS request header).
+	postSeq := func(seq uint64, body []byte) error {
+		postCtx, postCancel := context.WithTimeout(ctxSess, 12*time.Second)
+		defer postCancel()
+		pad := randomASCIIPadding(120, 220)
+		upPath := fmt.Sprintf("%s/%s/%d", basePath, sessionID, seq)
+		upURL := buildXHTTPURL(v.cfg.HostHeader, upPath, baseQuery, pad)
+		pReq, perr := http.NewRequestWithContext(postCtx, http.MethodPost, upURL, bytes.NewReader(body))
+		if perr != nil {
+			return perr
+		}
+		pReq.Host = v.cfg.HostHeader
+		pReq.ContentLength = int64(len(body))
+		pReq.Header.Set("Content-Type", "application/octet-stream")
+		pReq.Header.Set("Referer", upURL)
+		pReq.Header.Set("X-Padding", pad)
+		pResp, perr := cc.RoundTrip(pReq)
+		if perr != nil {
+			return perr
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(pResp.Body, 4096))
+		_ = pResp.Body.Close()
+		if pResp.StatusCode < 200 || pResp.StatusCode >= 300 {
+			return &xhttpStatusError{stage: fmt.Sprintf("packet-up seq=%d", seq), status: pResp.StatusCode}
+		}
+		return nil
+	}
+	if err := postSeq(0, initialPayload); err != nil {
+		stopDial()
+		abortGet()
+		return nil, err
+	}
+
+	var getRes getOutcome
+	select {
+	case getRes = <-getCh:
+	case <-ctxSess.Done():
+		stopDial()
+		abortGet()
+		return nil, ctxSess.Err()
+	}
+	stopDial()
+	if getRes.err != nil {
+		cancelSess()
+		return nil, getRes.err
+	}
+	getResp := getRes.resp
+	if getResp.StatusCode < 200 || getResp.StatusCode >= 300 {
+		_ = getResp.Body.Close()
+		cancelSess()
+		return nil, &xhttpStatusError{stage: "packet-up GET", status: getResp.StatusCode}
+	}
+
+	pr, pw := io.Pipe()
+	go func() {
+		defer cancelSess()
+		defer pr.Close()
+		buf := make([]byte, 32*1024)
+		var seq uint64 = 1
+		for {
+			n, rerr := pr.Read(buf)
+			if n > 0 {
+				if perr := postSeq(seq, buf[:n]); perr != nil {
+					return
+				}
+				seq++
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+	return &vlessRespConn{Conn: &rwPipeConn{r: getResp.Body, w: pw, addrStr: v.endpoint, onClose: cancelSess}}, nil
+}
+
+var grpcWriteBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024+32)
+		return &b
+	},
+}
+
+// encodeGRPCHunkFrameInto writes a gRPC length-prefixed Gun/Tun protobuf Hunk into dst without heap allocs.
+func encodeGRPCHunkFrameInto(dst, payload []byte) []byte {
 	var lenVarint [binary.MaxVarintLen64]byte
 	vn := binary.PutUvarint(lenVarint[:], uint64(len(payload)))
 	pbLen := 1 + vn + len(payload)
-	out := make([]byte, 5+pbLen)
+	need := 5 + pbLen
+	var out []byte
+	if cap(dst) >= need {
+		out = dst[:need]
+	} else {
+		out = make([]byte, need)
+	}
 	out[0] = 0x00 // uncompressed gRPC message
 	binary.BigEndian.PutUint32(out[1:5], uint32(pbLen))
 	out[5] = 0x0a // protobuf field 1, wire type 2 (bytes)
 	copy(out[6:6+vn], lenVarint[:vn])
 	copy(out[6+vn:], payload)
 	return out
+}
+
+// EncodeGRPCHunkFrame wraps raw payload bytes into a gRPC length-prefixed Gun/Tun protobuf Hunk (field 1 bytes).
+func EncodeGRPCHunkFrame(payload []byte) []byte {
+	return encodeGRPCHunkFrameInto(nil, payload)
 }
 
 // ReadGRPCHunkFrame decodes one gRPC length-prefixed Gun/Tun protobuf Hunk from r.
@@ -782,13 +1092,15 @@ func (c *grpcHunkConn) Write(p []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	const maxChunk = 32 * 1024
+	bp := grpcWriteBufPool.Get().(*[]byte)
+	defer grpcWriteBufPool.Put(bp)
 	written := 0
 	for len(p) > 0 {
 		chunk := p
 		if len(chunk) > maxChunk {
 			chunk = p[:maxChunk]
 		}
-		frame := EncodeGRPCHunkFrame(chunk)
+		frame := encodeGRPCHunkFrameInto((*bp)[:0], chunk)
 		if _, err := c.w.Write(frame); err != nil {
 			return written, err
 		}
@@ -848,7 +1160,32 @@ func (v *VlessXHTTPSlot) openGRPCStream(ctx context.Context, initialPayload []by
 	return &vlessRespConn{Conn: &grpcHunkConn{r: resp.Body, w: pw, addrStr: v.endpoint}}, nil
 }
 
-func (v *VlessXHTTPSlot) openWSStream(base net.Conn, initialPayload []byte) (net.Conn, error) {
+// bindConnContextDeadline enforces a bounded handshake deadline and immediately wakes blocked
+// Read/Write calls if ctx cancels, clearing the deadline cleanly when the returned stop func runs.
+func bindConnContextDeadline(ctx context.Context, conn net.Conn, maxWait time.Duration) func() {
+	dl := time.Now().Add(maxWait)
+	if ctx != nil {
+		if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+			dl = ctxDL
+		}
+	}
+	_ = conn.SetDeadline(dl)
+	stopCancel := func() bool { return false }
+	if ctx != nil {
+		stopCancel = context.AfterFunc(ctx, func() {
+			_ = conn.SetDeadline(time.Now())
+		})
+	}
+	return func() {
+		stopCancel()
+		_ = conn.SetDeadline(time.Time{})
+	}
+}
+
+func (v *VlessXHTTPSlot) openWSStream(ctx context.Context, base net.Conn, initialPayload []byte) (net.Conn, error) {
+	stopDL := bindConnContextDeadline(ctx, base, 5*time.Second)
+	defer stopDL()
+
 	var nonce [16]byte
 	_, _ = rand.Read(nonce[:])
 	key := base64.StdEncoding.EncodeToString(nonce[:])
@@ -865,6 +1202,7 @@ func (v *VlessXHTTPSlot) openWSStream(base net.Conn, initialPayload []byte) (net
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusSwitchingProtocols {
+		_ = resp.Body.Close()
 		return nil, fmt.Errorf("ws upgrade failed: %s", resp.Status)
 	}
 	wsConn := newWSStreamConn(base, br)
@@ -886,7 +1224,10 @@ func (b *bufferedConn) Read(p []byte) (int, error) {
 	return b.r.Read(p)
 }
 
-func (v *VlessXHTTPSlot) openHTTPUpgradeStream(base net.Conn, initialPayload []byte) (net.Conn, error) {
+func (v *VlessXHTTPSlot) openHTTPUpgradeStream(ctx context.Context, base net.Conn, initialPayload []byte) (net.Conn, error) {
+	stopDL := bindConnContextDeadline(ctx, base, 5*time.Second)
+	defer stopDL()
+
 	path := v.cfg.Path
 	if path == "" || !strings.HasPrefix(path, "/") {
 		path = "/" + path
@@ -904,6 +1245,7 @@ func (v *VlessXHTTPSlot) openHTTPUpgradeStream(base net.Conn, initialPayload []b
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusSwitchingProtocols {
+		_ = resp.Body.Close()
 		return nil, fmt.Errorf("httpupgrade failed: %s", resp.Status)
 	}
 	bc := &bufferedConn{Conn: base, r: br}
@@ -1469,12 +1811,14 @@ func (v *VlessXHTTPSlot) Close() error {
 		v.alive.Store(false)
 		close(v.doneCh)
 		v.h2Mu.Lock()
-		raw := v.h2Raw
-		v.h2Conn = nil
-		v.h2Raw = nil
+		raws := v.h2Raws
+		v.h2Conns = nil
+		v.h2Raws = nil
 		v.h2Mu.Unlock()
-		if raw != nil {
-			_ = raw.Close()
+		for _, r := range raws {
+			if r != nil {
+				_ = r.Close()
+			}
 		}
 	})
 	return nil

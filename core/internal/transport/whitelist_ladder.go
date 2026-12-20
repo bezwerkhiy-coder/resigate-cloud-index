@@ -57,9 +57,9 @@ func (s EscalationStage) Title() string {
 	case StageWarp:
 		return "WARP / MASQUE (ступень 2)"
 	case StageWebTunnel:
-		return "WebTunnel / XHTTP (ступень 3)"
+		return "CloudRelay / WebTunnel (ступень 3)"
 	case StageTURN:
-		return "TURN / WebRTC (ступень 4)"
+		return "WebRTC SFU / TURN (ступень 4)"
 	case StageDNSTT:
 		return "DNSTT бутстрап (ступень 5)"
 	default:
@@ -70,11 +70,12 @@ func (s EscalationStage) Title() string {
 // WhitelistLadder manages automatic ordered escalation across whitelist bypass transports
 // when strict operator filtering blocks direct SoftEther/OpenVPN pools.
 type WhitelistLadder struct {
-	mu           sync.Mutex
-	enabled      bool
-	stage        EscalationStage
-	failStreak   int
+	mu            sync.Mutex
+	enabled       bool
+	stage         EscalationStage
+	failStreak    int
 	lastEscalated time.Time
+	lastAutoCheck time.Time
 }
 
 func NewWhitelistLadder(enabled bool) *WhitelistLadder {
@@ -133,6 +134,31 @@ func (w *WhitelistLadder) Escalate() EscalationStage {
 	}
 	w.failStreak = 0
 	return w.stage
+}
+
+// TryAutoPromote probes direct normal connectivity at most once per 90s while escalated
+// and returns to StageNormal cleanly when the ISP/whitelist restriction lifts.
+func (w *WhitelistLadder) TryAutoPromote(now time.Time, probeFn func() bool) bool {
+	if w == nil || probeFn == nil {
+		return false
+	}
+	w.mu.Lock()
+	if !w.enabled || w.stage == StageNormal {
+		w.mu.Unlock()
+		return false
+	}
+	if !w.lastAutoCheck.IsZero() && now.Sub(w.lastAutoCheck) < 90*time.Second {
+		w.mu.Unlock()
+		return false
+	}
+	w.lastAutoCheck = now
+	w.mu.Unlock()
+
+	if !probeFn() {
+		return false
+	}
+	w.ResetNormal()
+	return true
 }
 
 func (w *WhitelistLadder) ResetNormal() {

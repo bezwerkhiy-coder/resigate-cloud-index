@@ -1013,6 +1013,40 @@ func (s *softEtherTransport) ReadPacket() ([]byte, error) {
 	}
 }
 
+func isSmallCriticalIPv4Packet(ipPkt []byte) bool {
+	if len(ipPkt) < 28 || len(ipPkt) > 384 || ipPkt[0]>>4 != 4 {
+		return false
+	}
+	ihl := int(ipPkt[0]&0x0F) * 4
+	if ihl < 20 || len(ipPkt) < ihl+8 {
+		return false
+	}
+	switch ipPkt[9] {
+	case 17: // UDP: DNS (:53) or small low-latency voice/game datagrams (<=256B, not HTTP/QUIC :80/:443)
+		dstPort := uint16(ipPkt[ihl+2])<<8 | uint16(ipPkt[ihl+3])
+		if dstPort == 53 {
+			return true
+		}
+		return dstPort != 443 && dstPort != 80 && len(ipPkt) <= 256
+	case 6: // TCP: bare SYN or initial TLS ClientHello on same session
+		if len(ipPkt) < ihl+20 {
+			return false
+		}
+		flags := ipPkt[ihl+13]
+		if flags&0x12 == 0x02 { // SYN without ACK
+			return true
+		}
+		doff := int(ipPkt[ihl+12]>>4) * 4
+		if doff >= 20 && len(ipPkt) > ihl+doff+5 {
+			pay := ipPkt[ihl+doff:]
+			if pay[0] == 0x16 && pay[5] == 0x01 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *softEtherTransport) Write(ipPkt []byte) (int, error) {
 	if s.closed.Load() {
 		return 0, net.ErrClosed
@@ -1032,6 +1066,18 @@ func (s *softEtherTransport) Write(ipPkt []byte) (int, error) {
 		eth[12], eth[13] = 0x08, 0x00
 		copy(eth[14:], ipPkt)
 		sent := s.udpAccel.SendEth(eth)
+		// Same-Tunnel Tiny-Flow Duplication: on cellular, mirror small critical frames (DNS, SYN, ClientHello,
+		// small voice/game UDP <= 256 B) onto Primary TCP of the EXACT SAME SoftEther session (same Exit IP!).
+		if sent && flagSEUDPCellular.Load() && isSmallCriticalIPv4Packet(ipPkt) {
+			if ws := s.pickWriterSlot(ipPkt); ws != nil {
+				dupEth := make([]byte, frameLen)
+				copy(dupEth, eth)
+				select {
+				case ws.tx <- dupEth:
+				default:
+				}
+			}
+		}
 		seEthScratchPool.Put(sc)
 		if sent {
 			return len(ipPkt), nil

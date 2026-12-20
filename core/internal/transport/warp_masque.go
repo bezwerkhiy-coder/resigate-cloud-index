@@ -35,19 +35,28 @@ import (
 )
 
 // Clean Cloudflare WireGuard/AWG endpoints across 162.159.192-195.*, 188.114.*, and 8.6.112.*
-// with standard & alternative UDP ports to defeat static IP/port filters.
+// mixing standard and non-standard Cloudflare UDP ports (854..7156) right from batch #1 to defeat static IP/port filters.
 var DefaultWarpAWGEndpoints = []string{
 	"162.159.195.1:500",
-	"162.159.195.1:2408",
-	"162.159.192.1:4500",
-	"162.159.192.1:2408",
+	"162.159.192.1:854",
 	"188.114.96.1:2408",
-	"188.114.96.2:4500",
 	"8.6.112.224:5279",
+	"162.159.195.1:878",
+	"162.159.192.1:4500",
+	"188.114.97.1:890",
 	"8.6.112.46:903",
+	"162.159.193.1:939",
+	"188.114.96.2:4500",
 	"8.6.112.206:3854",
+	"162.159.192.2:1701",
+	"188.114.98.1:987",
 	"8.6.112.31:859",
+	"162.159.195.2:1074",
+	"188.114.99.1:7156",
+	"162.159.195.1:2408",
+	"162.159.192.1:2408",
 	"8.6.112.113:864",
+	"188.114.97.3:880",
 	"8.6.112.6:2408",
 	"8.6.112.10:4500",
 	"188.114.97.1:500",
@@ -58,7 +67,6 @@ var DefaultWarpAWGEndpoints = []string{
 	"162.159.193.1:2408",
 	"162.159.192.7:4500",
 	"162.159.192.8:2408",
-	"162.159.195.2:500",
 	"162.159.195.4:4500",
 	"188.114.96.96:4500",
 }
@@ -99,8 +107,9 @@ const (
 	warpMASQUEConnectURI = "https://cloudflareaccess.com"
 	warpMASQUEProto      = "cf-connect-ip"
 	warpRegAPIEndpoint   = "https://api.cloudflareclient.com/v0a2158/reg"
+	warpRegAPIFallback   = "https://api.cloudflareclient.com/v0a4005/reg"
 	warpDefaultWGPeerPub = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
-	warpSkipPausePeriod  = 15 * time.Minute
+	warpSkipPausePeriod  = 60 * time.Minute
 	warpDefaultMTU       = 1280
 	warpAWGProbeTimeout  = 2200 * time.Millisecond
 	warpH3ProbeTimeout   = 1500 * time.Millisecond
@@ -166,16 +175,18 @@ type WarpProbeResult struct {
 	Endpoint  string
 	SNI       string
 	RTTMs     int
+	ViaPool   bool
 	SkipUntil time.Time
 	Reason    string
 }
 
 var (
-	warpSkipMu    sync.Mutex
-	warpSkipUntil time.Time
+	warpSkipMu       sync.Mutex
+	warpSkipUntil    time.Time
+	warpDirectUntil  time.Time
 )
 
-// IsWarpSkipped returns true if a recent probe observed full Cloudflare blockage (15m backoff).
+// IsWarpSkipped returns true if a recent probe observed full Cloudflare blockage (60m backoff).
 func IsWarpSkipped(now time.Time) bool {
 	warpSkipMu.Lock()
 	until := warpSkipUntil
@@ -183,18 +194,29 @@ func IsWarpSkipped(now time.Time) bool {
 	return !until.IsZero() && now.Before(until)
 }
 
-// ResetWarpSkipCooldown clears any negative probe backoff (useful on network switch).
+// IsWarpDirectSkipped returns true when direct Cloudflare WARP endpoints (AWG + MASQUE) are in cooldown.
+// Relayed Tier-4 tunnels over our VPN pool NEVER clear this cooldown.
+func IsWarpDirectSkipped(now time.Time) bool {
+	warpSkipMu.Lock()
+	until := warpDirectUntil
+	warpSkipMu.Unlock()
+	return !until.IsZero() && now.Before(until)
+}
+
+// ResetWarpSkipCooldown clears any negative probe backoff (useful on explicit network switch / deep wake).
 func ResetWarpSkipCooldown() {
 	warpSkipMu.Lock()
 	warpSkipUntil = time.Time{}
+	warpDirectUntil = time.Time{}
 	warpSkipMu.Unlock()
 }
 
-// SetWarpSkipCooldown records a 15-minute cooldown after all WARP tiers (AWG + H3 + H2) fail.
+// SetWarpSkipCooldown records a 60-minute cooldown after direct WARP tiers (AWG + H3 + H2) fail.
 func SetWarpSkipCooldown(now time.Time) time.Time {
 	until := now.Add(warpSkipPausePeriod)
 	warpSkipMu.Lock()
 	warpSkipUntil = until
+	warpDirectUntil = until
 	warpSkipMu.Unlock()
 	return until
 }
@@ -205,11 +227,146 @@ func DeleteWarpCachedAccounts(dataDir string) {
 	if strings.TrimSpace(dataDir) == "" {
 		return
 	}
-	for _, name := range []string{"warp_wg_account.json", "warp_account.json"} {
+	for _, name := range []string{"warp_wg_account.json", "warp_account.json", "warp_accounts_pool.json"} {
 		if err := os.Remove(filepath.Join(dataDir, name)); err != nil && !os.IsNotExist(err) {
 			_ = err
 		}
 	}
+}
+
+// LoadOrRegisterWarpWGAccountPool loads or registers up to wantCount (max 3) independent Cloudflare WARP
+// WireGuard accounts persisted in poolPath so multi-WARP slots and failovers never share one stale key.
+func LoadOrRegisterWarpWGAccountPool(
+	ctx context.Context,
+	poolPath string,
+	wantCount int,
+	dialFn func(context.Context, string, string) (net.Conn, error),
+) []*WarpWGAccount {
+	if wantCount <= 0 {
+		wantCount = 1
+	}
+	if wantCount > 3 {
+		wantCount = 3
+	}
+	var pool []*WarpWGAccount
+	if poolPath != "" {
+		if raw, err := os.ReadFile(poolPath); err == nil {
+			var loaded []*WarpWGAccount
+			if json.Unmarshal(raw, &loaded) == nil {
+				for _, acc := range loaded {
+					if acc != nil && acc.DeviceID != "" && acc.PrivateKeyB64 != "" && acc.PeerPublicKeyB64 != "" {
+						pool = append(pool, acc)
+					}
+				}
+			}
+		}
+	}
+	dirty := false
+	for len(pool) < wantCount && ctx.Err() == nil {
+		rCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
+		acc, err := RegisterWarpWGDevice(rCtx, dialFn)
+		cancel()
+		if err != nil || acc == nil {
+			break
+		}
+		pool = append(pool, acc)
+		dirty = true
+	}
+	if dirty && poolPath != "" && len(pool) > 0 {
+		_ = os.MkdirAll(filepath.Dir(poolPath), 0o755)
+		if b, err := json.MarshalIndent(pool, "", "  "); err == nil {
+			_ = os.WriteFile(poolPath, b, 0o600)
+		}
+	}
+	return pool
+}
+
+// ProbeWarpCleanEndpoints runs a quick bounded TCP/TLS reachability scan across Cloudflare WARP endpoints
+// and returns up to maxOut fastest reachable endpoints prioritizing distinct /16 prefixes.
+func ProbeWarpCleanEndpoints(ctx context.Context, endpoints []string, maxOut int) []string {
+	if len(endpoints) == 0 {
+		endpoints = DefaultWarpEndpoints
+	}
+	if maxOut <= 0 {
+		maxOut = 12
+	}
+	type epRes struct {
+		ep    string
+		rttMs int
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
+	defer cancel()
+
+	var mu sync.Mutex
+	var hits []epRes
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for _, ep := range endpoints {
+		wg.Add(1)
+		go func(target string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-pCtx.Done():
+				return
+			}
+			t0 := time.Now()
+			d := net.Dialer{Timeout: 1300 * time.Millisecond}
+			c, err := d.DialContext(pCtx, "tcp", target)
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+			ms := int(time.Since(t0).Milliseconds())
+			if ms <= 0 {
+				ms = 1
+			}
+			mu.Lock()
+			hits = append(hits, epRes{ep: target, rttMs: ms})
+			mu.Unlock()
+		}(ep)
+	}
+	wg.Wait()
+	if len(hits) == 0 {
+		return nil
+	}
+	// Sort fastest first, then pick distinct /16 prefixes first before filling remaining slots.
+	for i := 0; i < len(hits); i++ {
+		for j := i + 1; j < len(hits); j++ {
+			if hits[j].rttMs < hits[i].rttMs {
+				hits[i], hits[j] = hits[j], hits[i]
+			}
+		}
+	}
+	out := make([]string, 0, min(len(hits), maxOut))
+	used16 := make(map[string]bool, 8)
+	picked := make([]bool, len(hits))
+	for i, h := range hits {
+		if len(out) >= maxOut {
+			break
+		}
+		if host, _, err := net.SplitHostPort(h.ep); err == nil {
+			if a, perr := netip.ParseAddr(host); perr == nil && a.Is4() {
+				b := a.As4()
+				k := fmt.Sprintf("%d.%d", b[0], b[1])
+				if !used16[k] {
+					used16[k] = true
+					picked[i] = true
+					out = append(out, h.ep)
+				}
+			}
+		}
+	}
+	for i, h := range hits {
+		if len(out) >= maxOut {
+			break
+		}
+		if !picked[i] {
+			out = append(out, h.ep)
+		}
+	}
+	return out
 }
 
 // PrioritizeWarpEndpoints returns a copy of base with endpoints listed in demote shifted
@@ -481,6 +638,90 @@ func ProbeWarpAWG(
 	}
 }
 
+// ProbeWarpAWGViaDialer establishes a native Cloudflare WARP WireGuard tunnel through a non-WARP
+// pool UDP dialer (Tier 4 fallback when ISP blocks direct Cloudflare IP ranges). Uses compact MTU=1240
+// and clean standard WireGuard frames (no inner QUIC-CPS junk) across 4 top CF WireGuard endpoints.
+func ProbeWarpAWGViaDialer(
+	ctx context.Context,
+	acc *WarpWGAccount,
+	dnsServers []netip.Addr,
+	dialFn func(context.Context, string, string) (net.Conn, error),
+) (*WireGuardSlot, WarpProbeResult) {
+	if acc == nil || dialFn == nil {
+		return nil, WarpProbeResult{Mode: WarpPathSkip, ViaPool: true, Reason: "нет WARP-аккаунта или не-WARP UDP-слота"}
+	}
+	relayEPs := []string{
+		"162.159.195.1:2408",
+		"162.159.192.1:2408",
+		"162.159.195.1:500",
+		"162.159.192.1:4500",
+	}
+	type awgOutcome struct {
+		slot  *WireGuardSlot
+		ep    string
+		rttMs int
+		err   error
+	}
+	bCtx, bCancel := context.WithTimeout(ctx, 4800*time.Millisecond)
+	defer bCancel()
+	ch := make(chan awgOutcome, len(relayEPs))
+	for _, ep := range relayEPs {
+		go func(target string) {
+			t0 := time.Now()
+			cfg, err := BuildWarpAWGConfig(acc, target, dnsServers)
+			if err != nil {
+				ch <- awgOutcome{ep: target, err: err}
+				return
+			}
+			cfg.MTU = 1240
+			cfg.Jc = 0
+			cfg.SkipObfs = true
+			slot, err := ConnectWireGuardSlotWithDialer(bCtx, cfg, dialFn)
+			ch <- awgOutcome{
+				slot:  slot,
+				ep:    target,
+				rttMs: max(1, int(time.Since(t0).Milliseconds())),
+				err:   err,
+			}
+		}(ep)
+	}
+	var winner *awgOutcome
+	var firstErr error
+	for i := 0; i < len(relayEPs); i++ {
+		res := <-ch
+		if res.err == nil && res.slot != nil {
+			if winner == nil {
+				wCopy := res
+				winner = &wCopy
+				bCancel()
+			} else {
+				_ = res.slot.Close()
+			}
+		} else if res.err != nil && firstErr == nil {
+			firstErr = res.err
+		}
+	}
+	if winner != nil {
+		// Do NOT reset direct Cloudflare cooldown: Tier 4 succeeded *through* the VPN pool, not directly!
+		return winner.slot, WarpProbeResult{
+			Mode:     WarpPathAWG,
+			Endpoint: winner.ep,
+			RTTMs:    winner.rttMs,
+			ViaPool:  true,
+			Reason:   fmt.Sprintf("WARP-AWG через VPN-пул (UDP) поднят (%s, %d мс)", winner.ep, winner.rttMs),
+		}
+	}
+	reason := "WARP-AWG через пул (UDP) не ответил"
+	if firstErr != nil {
+		reason = fmt.Sprintf("WARP-AWG через пул (UDP): %v", firstErr)
+	}
+	return nil, WarpProbeResult{
+		Mode:    WarpPathSkip,
+		ViaPool: true,
+		Reason:  reason,
+	}
+}
+
 // LoadOrRegisterWarpAccount reads cached v2 P-256 MASQUE credentials or executes authentic 2-step registration/enrollment.
 func LoadOrRegisterWarpAccount(ctx context.Context, cachePath string, dialFn func(context.Context, string, string) (net.Conn, error)) (*WarpAccount, error) {
 	if cachePath != "" {
@@ -593,34 +834,47 @@ func cfAPIPostReg(ctx context.Context, dialFn func(context.Context, string, stri
 		"locale":     "en_US",
 	})
 	client := makeCFHTTPClient(dialFn)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, warpRegAPIEndpoint, bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json; charset=UTF-8")
-	req.Header.Set("User-Agent", "okhttp/4.12.0")
-	req.Header.Set("CF-Client-Version", "a-6.30-3596")
+	var lastErr error
+	for _, apiURL := range []string{warpRegAPIEndpoint, warpRegAPIFallback} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL, bytes.NewReader(payload))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json; charset=UTF-8")
+		req.Header.Set("User-Agent", "okhttp/4.12.0")
+		req.Header.Set("CF-Client-Version", "a-6.30-3596")
 
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("warp register failed: %w", err)
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("warp register failed: %w", err)
+			continue
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
+		_ = resp.Body.Close()
+		if rerr != nil {
+			lastErr = rerr
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			lastErr = fmt.Errorf("warp register status %d", resp.StatusCode)
+			continue
+		}
+		var regResp cfRegResponse
+		if err := json.Unmarshal(body, &regResp); err != nil {
+			lastErr = fmt.Errorf("warp register decode: %w", err)
+			continue
+		}
+		if regResp.ID == "" {
+			lastErr = errors.New("warp register returned empty id")
+			continue
+		}
+		return &regResp, nil
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
-	if err != nil {
-		return nil, err
+	if lastErr == nil {
+		lastErr = errors.New("warp register failed")
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("warp register status %d", resp.StatusCode)
-	}
-	var regResp cfRegResponse
-	if err := json.Unmarshal(body, &regResp); err != nil {
-		return nil, fmt.Errorf("warp register decode: %w", err)
-	}
-	if regResp.ID == "" {
-		return nil, errors.New("warp register returned empty id")
-	}
-	return &regResp, nil
+	return nil, lastErr
 }
 
 func cfAPIEnrollMasque(ctx context.Context, dialFn func(context.Context, string, string) (net.Conn, error), deviceID, token, pubSPKIB64 string) (*cfRegResponse, error) {
@@ -631,32 +885,43 @@ func cfAPIEnrollMasque(ctx context.Context, dialFn func(context.Context, string,
 		"name":        "ResiGate",
 	})
 	client := makeCFHTTPClient(dialFn)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, warpRegAPIEndpoint+"/"+deviceID, bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json; charset=UTF-8")
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("User-Agent", "okhttp/4.12.0")
-	req.Header.Set("CF-Client-Version", "a-6.30-3596")
+	var lastErr error
+	for _, apiBase := range []string{warpRegAPIEndpoint, warpRegAPIFallback} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPatch, apiBase+"/"+deviceID, bytes.NewReader(payload))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json; charset=UTF-8")
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("User-Agent", "okhttp/4.12.0")
+		req.Header.Set("CF-Client-Version", "a-6.30-3596")
 
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("warp masque enroll failed: %w", err)
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("warp masque enroll failed: %w", err)
+			continue
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
+		_ = resp.Body.Close()
+		if rerr != nil {
+			lastErr = rerr
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			lastErr = fmt.Errorf("warp masque enroll status %d", resp.StatusCode)
+			continue
+		}
+		var regResp cfRegResponse
+		if json.Unmarshal(body, &regResp) == nil && regResp.ID != "" {
+			return &regResp, nil
+		}
+		return nil, nil
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
-	if err != nil {
-		return nil, err
+	if lastErr == nil {
+		lastErr = errors.New("warp masque enroll failed")
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("warp masque enroll status %d", resp.StatusCode)
-	}
-	var regResp cfRegResponse
-	if json.Unmarshal(body, &regResp) == nil && regResp.ID != "" {
-		return &regResp, nil
-	}
-	return nil, nil
+	return nil, lastErr
 }
 
 // ProbeWarpPath runs the fast parallel Cloudflare availability test across supplied endpoints in bounded batches of 4:
@@ -760,7 +1025,7 @@ func ProbeWarpPath(
 		Mode:      WarpPathSkip,
 		Endpoint:  endpoints[0],
 		SkipUntil: until,
-		Reason:    fmt.Sprintf("Cloudflare заблокирован на всех %d эндпоинтах (H3 и H2); пауза 15 мин", len(endpoints)),
+		Reason:    fmt.Sprintf("Cloudflare заблокирован на всех %d эндпоинтах (H3 и H2); пауза %d мин", len(endpoints), int(warpSkipPausePeriod.Minutes())),
 	}
 }
 
@@ -816,7 +1081,7 @@ func ProbeWarpMASQUESmart(ctx context.Context, endpoints []string, snis []string
 		Mode:      WarpPathSkip,
 		Endpoint:  endpoints[0],
 		SkipUntil: until,
-		Reason:    fmt.Sprintf("MASQUE заблокирован на %d эндпоинтах и %d SNI; пауза 15 мин", len(endpoints), len(snis)),
+		Reason:    fmt.Sprintf("MASQUE заблокирован на %d эндпоинтах и %d SNI; пауза 60 мин", len(endpoints), len(snis)),
 	}
 }
 
@@ -849,24 +1114,111 @@ func defaultWarpH2Probe(ctx context.Context, endpoint string) error {
 }
 
 func defaultWarpH2ProbeSNI(ctx context.Context, endpoint, sni string) error {
+	return warpH2ProbeSNIViaDialer(ctx, endpoint, sni, nil)
+}
+
+func warpH2ProbeSNIViaDialer(ctx context.Context, endpoint, sni string, dialFn func(context.Context, string, string) (net.Conn, error)) error {
 	if sni == "" {
 		sni = warpMASQUESNI
 	}
-	d := net.Dialer{Timeout: warpH2ProbeTimeout}
-	raw, err := d.DialContext(ctx, "tcp", endpoint)
+	var raw net.Conn
+	var err error
+	if dialFn != nil {
+		raw, err = dialFn(ctx, "tcp", endpoint)
+	} else {
+		d := net.Dialer{Timeout: warpH2ProbeTimeout}
+		raw, err = d.DialContext(ctx, "tcp", endpoint)
+	}
 	if err != nil {
 		return err
 	}
 	defer raw.Close()
 	uc := utls.UClient(raw, &utls.Config{
-		ServerName:         sni,
-		InsecureSkipVerify: true,
-		NextProtos:         []string{"h2"},
+		ServerName:                         sni,
+		InsecureSkipVerify:                 true,
+		NextProtos:                         []string{"h2"},
+		PreferSkipResumptionOnNilExtension: true,
 	}, utls.HelloChrome_Auto)
 	if err := uc.HandshakeContext(ctx); err != nil {
 		return err
 	}
 	return nil
+}
+
+// ProbeWarpMASQUEViaDialer probes Cloudflare MASQUE HTTP/2 endpoints through a caller-provided non-WARP
+// tunnel dialer (Tier 4 fallback when the local ISP blocks direct access to all Cloudflare WARP IP ranges).
+func ProbeWarpMASQUEViaDialer(
+	ctx context.Context,
+	endpoints []string,
+	sni string,
+	dialFn func(context.Context, string, string) (net.Conn, error),
+) WarpProbeResult {
+	if dialFn == nil {
+		return WarpProbeResult{Mode: WarpPathSkip, Reason: "нет активного не-WARP туннеля для Tier 4"}
+	}
+	if len(endpoints) == 0 {
+		endpoints = DefaultWarpEndpoints
+	}
+	if sni == "" {
+		sni = warpMASQUESNI
+	}
+	batch := endpoints
+	if len(batch) > 4 {
+		batch = batch[:4]
+	}
+	rCtx, rCancel := context.WithTimeout(ctx, 4000*time.Millisecond)
+	defer rCancel()
+
+	type outcome struct {
+		ep    string
+		rttMs int
+		err   error
+	}
+	ch := make(chan outcome, len(batch))
+	for _, ep := range batch {
+		go func(target string) {
+			t0 := time.Now()
+			err := warpH2ProbeSNIViaDialer(rCtx, target, sni, dialFn)
+			ms := int(time.Since(t0).Milliseconds())
+			if ms <= 0 {
+				ms = 1
+			}
+			ch <- outcome{ep: target, rttMs: ms, err: err}
+		}(ep)
+	}
+	var win *outcome
+	var firstErr error
+	for i := 0; i < len(batch); i++ {
+		res := <-ch
+		if res.err == nil && win == nil {
+			wc := res
+			win = &wc
+			rCancel()
+		} else if res.err != nil && firstErr == nil {
+			firstErr = res.err
+		}
+	}
+	if win != nil {
+		// Do NOT reset direct Cloudflare cooldown: Tier 4 succeeded *through* the VPN pool, not directly!
+		return WarpProbeResult{
+			Mode:     WarpPathH2,
+			Endpoint: win.ep,
+			SNI:      sni,
+			RTTMs:    win.rttMs,
+			ViaPool:  true,
+			Reason:   fmt.Sprintf("MASQUE HTTP/2 через VPN-пул доступен (%s, %d мс)", win.ep, win.rttMs),
+		}
+	}
+	reason := "MASQUE HTTP/2 через пул недоступен"
+	if firstErr != nil {
+		reason = fmt.Sprintf("MASQUE HTTP/2 через пул недоступен: %v", firstErr)
+	}
+	return WarpProbeResult{
+		Mode:     WarpPathSkip,
+		Endpoint: batch[0],
+		ViaPool:  true,
+		Reason:   reason,
+	}
 }
 
 // WarpSlot implements TransportSlot, RawL3Transport (H3 & H2 MASQUE CONNECT-IP), and PowerIdleController
@@ -877,6 +1229,8 @@ type WarpSlot struct {
 	sni        string
 	connectURI string
 	mode       WarpPathMode
+	viaPool    bool
+	dialFn     func(context.Context, string, string) (net.Conn, error)
 	account    *WarpAccount
 	l3         *L3Stack
 	quicConn   quic.Connection
@@ -898,8 +1252,20 @@ type WarpSlot struct {
 	natDemux func([]byte) bool
 }
 
-// ConnectWarpSlot dials a WARP/MASQUE FAST slot using probed mode (H3 CONNECT-IP or H2 CONNECT-IP over RFC 9484).
+// ConnectWarpSlot dials a WARP/MASQUE FAST slot directly using probed mode (H3 or H2 CONNECT-IP over RFC 9484).
 func ConnectWarpSlot(ctx context.Context, acc *WarpAccount, probe WarpProbeResult, dnsServers []netip.Addr) (*WarpSlot, error) {
+	return ConnectWarpSlotWithDialer(ctx, acc, probe, dnsServers, nil)
+}
+
+// ConnectWarpSlotWithDialer dials a WARP/MASQUE FAST slot either directly (dialFn==nil) or via an
+// active non-WARP pool slot (dialFn!=nil, forced to MASQUE HTTP/2 over TCP).
+func ConnectWarpSlotWithDialer(
+	ctx context.Context,
+	acc *WarpAccount,
+	probe WarpProbeResult,
+	dnsServers []netip.Addr,
+	dialFn func(context.Context, string, string) (net.Conn, error),
+) (*WarpSlot, error) {
 	if probe.Mode == WarpPathSkip {
 		return nil, errors.New("warp path blocked/skipped")
 	}
@@ -923,12 +1289,18 @@ func ConnectWarpSlot(ctx context.Context, acc *WarpAccount, probe WarpProbeResul
 		return nil, err
 	}
 
+	mode := probe.Mode
+	if dialFn != nil || probe.ViaPool {
+		mode = WarpPathH2
+	}
 	ws := &WarpSlot{
 		id:         NextSlotID(),
 		endpoint:   ep,
 		sni:        sni,
 		connectURI: warpMASQUEConnectURI,
-		mode:       probe.Mode,
+		mode:       mode,
+		viaPool:    probe.ViaPool || dialFn != nil,
+		dialFn:     dialFn,
 		account:    acc,
 		l3:         l3,
 		mtu:        warpDefaultMTU,
@@ -937,7 +1309,7 @@ func ConnectWarpSlot(ctx context.Context, acc *WarpAccount, probe WarpProbeResul
 	}
 	ws.alive.Store(true)
 
-	if probe.Mode == WarpPathH3 {
+	if mode == WarpPathH3 {
 		if err := ws.dialMASQUEH3(ctx); err != nil {
 			l3.Close()
 			return nil, err
@@ -1118,17 +1490,24 @@ func (w *WarpSlot) dialMASQUEH3(ctx context.Context) error {
 // dialMASQUEH2 establishes an authentic RFC 9484 CONNECT-IP tunnel over HTTP/2 using http2.Framer + HPACK
 // (standard http2.ClientConn cannot emit Extended CONNECT with :protocol=cf-connect-ip).
 func (w *WarpSlot) dialMASQUEH2(ctx context.Context) error {
-	d := net.Dialer{Timeout: 5 * time.Second}
-	raw, err := d.DialContext(ctx, "tcp", w.endpoint)
+	var raw net.Conn
+	var err error
+	if w.dialFn != nil {
+		raw, err = w.dialFn(ctx, "tcp", w.endpoint)
+	} else {
+		d := net.Dialer{Timeout: 5 * time.Second}
+		raw, err = d.DialContext(ctx, "tcp", w.endpoint)
+	}
 	if err != nil {
 		return err
 	}
 	_, uCerts, peerPub := w.buildAccountCertChain()
 	uCfg := &utls.Config{
-		ServerName:         w.sni,
-		NextProtos:         []string{"h2"},
-		Certificates:       uCerts,
-		InsecureSkipVerify: true,
+		ServerName:                         w.sni,
+		NextProtos:                         []string{"h2"},
+		Certificates:                       uCerts,
+		InsecureSkipVerify:                 true,
+		PreferSkipResumptionOnNilExtension: true,
 	}
 	if peerPub != nil {
 		uCfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
@@ -1165,6 +1544,30 @@ func (w *WarpSlot) dialMASQUEH2(ctx context.Context) error {
 	if err := framer.WriteWindowUpdate(0, 1<<20); err != nil {
 		_ = uc.Close()
 		return err
+	}
+
+	// Per RFC 8441 §3, wait for server's initial SETTINGS frame before emitting Extended CONNECT (:protocol)
+	// so strict HTTP/2 peers never reject stream 1 with PROTOCOL_ERROR.
+	for i := 0; i < 4; i++ {
+		fr, ferr := framer.ReadFrame()
+		if ferr != nil {
+			_ = uc.Close()
+			return fmt.Errorf("masque h2 server settings read: %w", ferr)
+		}
+		switch f := fr.(type) {
+		case *http2.SettingsFrame:
+			if !f.IsAck() {
+				_ = framer.WriteSettingsAck()
+				i = 4
+			}
+		case *http2.PingFrame:
+			if !f.IsAck() {
+				_ = framer.WritePing(true, f.Data)
+			}
+		case *http2.GoAwayFrame:
+			_ = uc.Close()
+			return fmt.Errorf("masque h2 goaway before connect: %v", f.ErrCode)
+		}
 	}
 
 	var hdrBuf bytes.Buffer

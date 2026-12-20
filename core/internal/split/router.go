@@ -631,7 +631,9 @@ func IsYouTubeControlHost(host string) bool {
 	return h == "youtube.com" || strings.HasSuffix(h, ".youtube.com") ||
 		h == "youtu.be" || strings.HasSuffix(h, ".youtu.be") ||
 		h == "youtube-nocookie.com" || strings.HasSuffix(h, ".youtube-nocookie.com") ||
-		h == "youtubei.googleapis.com" || strings.HasSuffix(h, ".youtubei.googleapis.com")
+		h == "youtubei.googleapis.com" || strings.HasSuffix(h, ".youtubei.googleapis.com") ||
+		h == "youtube.googleapis.com" || strings.HasSuffix(h, ".youtube.googleapis.com") ||
+		h == "jnn-pa.googleapis.com" || strings.HasSuffix(h, ".jnn-pa.googleapis.com")
 }
 
 // IsRUBankOrPaymentHost reports whether host belongs to Russian banking or SBP/Mir payment infrastructure.

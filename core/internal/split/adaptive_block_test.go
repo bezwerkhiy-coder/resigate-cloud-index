@@ -83,6 +83,41 @@ func TestFlowProfileClassifierAndRUBankDomains(t *testing.T) {
 	if IsRUBankOrPaymentHost("youtube.com") {
 		t.Fatal("youtube.com must not match IsRUBankOrPaymentHost")
 	}
+
+	// Early 1.2s / 1 MiB bulk offload & Android App/Early-UDP classifiers.
+	if got := fc.ClassifyMidStream("fast-mirror.example.org", 1500*1024, 32*1024, 1500*time.Millisecond); got != ClassBulkDownload {
+		t.Fatalf("expected early 1.2s/1MB bulk promotion, got %v", got)
+	}
+	if got := ClassifyApp("org.telegram.messenger", false); got != ClassSocialBurst {
+		t.Fatalf("expected ClassSocialBurst for Telegram TCP, got %v", got)
+	}
+	if got := ClassifyApp("org.telegram.messenger", true); got != ClassVoiceGame {
+		t.Fatalf("expected ClassVoiceGame for Telegram UDP call, got %v", got)
+	}
+	if got := ClassifyApp("com.tencent.ig", true); got != ClassVoiceGame {
+		t.Fatalf("expected ClassVoiceGame for PUBG Mobile, got %v", got)
+	}
+	if got := ClassifyEarlyUDP([]int{96, 112, 88, 104}, []int64{20, 22, 19}); got != ClassVoiceGame {
+		t.Fatalf("expected ClassVoiceGame on 20ms isochronous small UDP, got %v", got)
+	}
+	if got := ClassifyEarlyUDP([]int{1320, 1280, 1340, 1300}, []int64{4, 5, 6}); got != ClassVideoStream {
+		t.Fatalf("expected ClassVideoStream on heavy QUIC UDP bursts, got %v", got)
+	}
+
+	// Phase A3: Known hardcoded DoH IPs & Ad-Waterfall SDK burst detector.
+	if !IsKnownDoHResolverIP("1.1.1.1") || !IsKnownDoHResolverIP("8.8.8.8") || IsKnownDoHResolverIP("142.250.74.14") {
+		t.Fatal("IsKnownDoHResolverIP classification mismatch")
+	}
+	now := time.Now()
+	_ = ObserveAdWaterfall("sdk1.applovin.com", "com.tencent.ig", now)
+	_ = ObserveAdWaterfall("bid.vungle.com", "com.tencent.ig", now.Add(100*time.Millisecond))
+	if !ObserveAdWaterfall("rtb.ironsrc.mobi", "com.tencent.ig", now.Add(200*time.Millisecond)) {
+		t.Fatal("expected Ad-Waterfall burst flagged on 3rd distinct SDK domain within 900ms")
+	}
+	// Protected Google/YouTube/Telegram hosts MUST NEVER trigger Ad-Waterfall false positive.
+	if ObserveAdWaterfall("rr1.googlevideo.com", "com.google.android.youtube", now) {
+		t.Fatal("protected googlevideo host must never trigger Ad-Waterfall")
+	}
 }
 
 func TestDomainBlockCacheOptInSafetyAndSteps(t *testing.T) {

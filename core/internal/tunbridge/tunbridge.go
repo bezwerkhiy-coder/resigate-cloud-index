@@ -31,6 +31,7 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 
 	"resigate/core/internal/gateway"
+	"resigate/core/internal/netbridge"
 	"resigate/core/internal/pool"
 	"resigate/core/internal/split"
 	"resigate/core/internal/transport"
@@ -151,6 +152,7 @@ type Bridge struct {
 	staleInflight map[string]struct{}
 	udpSem        chan struct{}
 	lastYTNotify        atomic.Int64
+	privateDnsBlocked   atomic.Uint64
 	blockQUIC           atomic.Bool
 	killSwitch          atomic.Bool
 	dnsStripHTTPSECH    atomic.Bool
@@ -303,6 +305,11 @@ func Start(cfg Config) (*Bridge, error) {
 	b.geoMatchedDNS.Store(true)
 	b.directDNS.Store("")
 	b.l3nat.SetOnRemove(func(e L3NatEntry) {
+		if b.gateway != nil && e.Host != "" && !e.CreatedAt.IsZero() && (e.RxBytes > 0 || e.TxBytes > 0) {
+			if cls := b.gateway.Classifier(); cls != nil {
+				cls.RecordTransferCompleted(e.Host, e.RxBytes, e.TxBytes, time.Since(e.CreatedAt))
+			}
+		}
 		if b.pool == nil {
 			return
 		}
@@ -342,6 +349,14 @@ func (b *Bridge) SetBlockQUIC(enabled bool) {
 
 func (b *Bridge) SetKillSwitch(enabled bool) {
 	b.killSwitch.Store(enabled)
+}
+
+// PrivateDNSBlockedCount returns the count of intercepted client DoH-IP (:443) or DoT (:853) bypass attempts.
+func (b *Bridge) PrivateDNSBlockedCount() uint64 {
+	if b == nil {
+		return 0
+	}
+	return b.privateDnsBlocked.Load()
 }
 
 // SetNetworkProfile adjusts L3NAT MSS clamping (1232 on LTE MTU 1400/1380 vs 1340 on Wi-Fi/TV)
@@ -599,6 +614,28 @@ func (b *Bridge) pruneNATLoop() {
 						}
 					}
 				}
+				if b.gateway != nil {
+					if cls := b.gateway.Classifier(); cls != nil {
+						cands := b.l3nat.SnapshotPromotableFlows(now, 1200*time.Millisecond, 512*1024)
+						for i := range cands {
+							c := &cands[i]
+							if split.TrafficClass(c.TrafficClass) != split.ClassDefault {
+								continue
+							}
+							newCls := cls.ClassifyMidStream(c.Host, c.RxBytes, c.TxBytes, now.Sub(c.CreatedAt))
+							if newCls == split.ClassVideoStream || newCls == split.ClassBulkDownload {
+								if _, slotIdx, changed := b.l3nat.ApplyMidStreamPromotion(c.OrigSrcIP, c.OrigSrcPort, c.OrigDstIP, c.OrigDstPort, c.TunnelID, int(newCls)); changed && b.pool != nil {
+									if newCls == split.ClassVideoStream {
+										b.pool.BeginVideoStream(slotIdx)
+									} else {
+										b.pool.MarkSlotBulk(slotIdx, true)
+									}
+									b.pool.RecordAdaptation(newCls, slotIdx)
+								}
+							}
+						}
+					}
+				}
 			}
 			b.natMu.Lock()
 			for k, exp := range b.natBypassFlows {
@@ -623,6 +660,38 @@ func (b *Bridge) FlushSlotNAT(slotIdx int) {
 			_ = b.writeRawTun(rst)
 		}
 	}
+}
+
+// FlushYouTubeNonShadowNAT resets all active YouTube L3 NAT flows outside Shadow #99
+// so the YouTube app immediately opens fresh sockets via the verified ad-free region.
+func (b *Bridge) FlushYouTubeNonShadowNAT() {
+	if b == nil || b.l3nat == nil {
+		return
+	}
+	removed := b.l3nat.FlushHostFlowsExceptSlot(pool.ShadowSlotIndex, split.IsYouTubeHost)
+	for i := range removed {
+		if rst := removed[i].ResetPacket(); len(rst) > 0 {
+			_ = b.writeRawTun(rst)
+		}
+	}
+}
+
+// FlushWakeupState clears stale L3 NAT flows (with TCP RSTs), DoT connections, and DNS cache
+// after long Doze sleep while preserving the FakeIP mapping table for active apps.
+func (b *Bridge) FlushWakeupState() {
+	if b == nil {
+		return
+	}
+	if b.l3nat != nil {
+		removed := b.l3nat.FlushAllFlows()
+		for i := range removed {
+			if rst := removed[i].ResetPacket(); len(rst) > 0 {
+				_ = b.writeRawTun(rst)
+			}
+		}
+	}
+	b.clearDoTPool()
+	b.ClearDNSCache()
 }
 
 func (b *Bridge) ensureNatDemux(tun transport.RawL3Transport, slotIdx int) {
@@ -983,6 +1052,10 @@ func (b *Bridge) tryHandleFastPathNAT(pkt []byte) bool {
 	isFinRst := flags&0x05 != 0
 	doff := int(pkt[ihl+12]>>4) * 4
 	hasPayload := doff >= 20 && totalLen > ihl+doff
+	payloadBytes := 0
+	if hasPayload {
+		payloadBytes = totalLen - (ihl + doff)
+	}
 	clientSeq := binary.BigEndian.Uint32(pkt[ihl+4 : ihl+8])
 	var clientAck uint32
 	if flags&0x10 != 0 { // ACK bit
@@ -990,7 +1063,7 @@ func (b *Bridge) tryHandleFastPathNAT(pkt []byte) bool {
 	}
 	key := l3OutKey{srcIP: srcIP, srcPort: srcPort, dstIP: dstIP, dstPort: dstPort}
 
-	if entry, found := b.l3nat.LookupOutboundPkt(key, isFinRst, isSYN, hasPayload, clientAck); found {
+	if entry, found := b.l3nat.LookupOutboundPktBytes(key, isFinRst, isSYN, hasPayload, payloadBytes, clientAck); found {
 		rawTun, hasRaw := b.pool.GetRawL3(entry.SlotIdx)
 		if hasRaw && rawTun.ID() == entry.TunnelID {
 			out := make([]byte, totalLen)
@@ -1030,12 +1103,10 @@ func (b *Bridge) tryHandleFastPathNAT(pkt []byte) bool {
 	if b.router != nil {
 		lbMode = b.router.LoadBalanceMode()
 	}
-	flowClass := split.ClassVideoStream
+	flowClass := split.ClassifyStaticHost(dom)
 	if b.gateway != nil {
 		if cls := b.gateway.Classifier(); cls != nil {
-			if c := cls.Classify(dom, dstPort, false); c != split.ClassDefault {
-				flowClass = c
-			}
+			flowClass = cls.Classify(dom, dstPort, false)
 		}
 	}
 	slots := b.pool.OrderedSlotsForClass(dom, flowClass, lbMode)
@@ -1071,7 +1142,7 @@ func (b *Bridge) tryHandleFastPathNAT(pkt []byte) bool {
 	// Fast 0ms path: IPv4 already cached inside the chosen tunnel's netstack.
 	if realIP, hit := rawTun.LookupIPv4Cached(dom); hit {
 		b.ensureNatDemux(rawTun, slotIdx)
-		if entry, inserted := b.l3nat.InsertWithClassSeq(srcIP, srcPort, dstIP, dstPort, realIP, rawTun.LocalIPv4(), maxMSS, slotIdx, rawTun.ID(), int(flowClass), clientSeq); inserted {
+		if entry, inserted := b.l3nat.InsertWithHostClassSeq(srcIP, srcPort, dstIP, dstPort, realIP, rawTun.LocalIPv4(), maxMSS, slotIdx, rawTun.ID(), dom, int(flowClass), clientSeq); inserted {
 			markNatActive(slotIdx, flowClass)
 			out := make([]byte, totalLen)
 			copy(out, pkt[:totalLen])
@@ -1134,7 +1205,7 @@ func (b *Bridge) tryHandleFastPathNAT(pkt []byte) bool {
 			return
 		}
 		b.ensureNatDemux(rawTun, slotIdx)
-		entry, inserted := b.l3nat.InsertWithClassSeq(srcIP, srcPort, dstIP, dstPort, realIP, rawTun.LocalIPv4(), maxMSS, slotIdx, rawTun.ID(), int(flowClass), clientSeq)
+		entry, inserted := b.l3nat.InsertWithHostClassSeq(srcIP, srcPort, dstIP, dstPort, realIP, rawTun.LocalIPv4(), maxMSS, slotIdx, rawTun.ID(), dom, int(flowClass), clientSeq)
 		if !inserted {
 			fallback()
 			return
@@ -1185,7 +1256,42 @@ func (b *Bridge) handleTCPForward(r *tcp.ForwarderRequest) {
 		r.Complete(true)
 		return
 	}
-	// Block third-party client DoT (port 853), WebRTC/TURN TCP, and local SMB/NetBIOS probes when armed.
+	// Block DoH-IP (:443), client DoT (:853), WebRTC/TURN TCP, and local SMB/NetBIOS probes when armed.
+	if b.router != nil && b.router.BlockAdsEnabled() {
+		if id.LocalPort == 853 {
+			b.privateDnsBlocked.Add(1)
+			if b.gateway != nil {
+				b.gateway.RecordBlocked()
+			}
+			r.Complete(true)
+			return
+		}
+		if id.LocalPort == 443 && split.IsKnownDoHResolverIP(dstIP.String()) {
+			b.privateDnsBlocked.Add(1)
+			if b.gateway != nil {
+				b.gateway.RecordBlocked()
+			}
+			r.Complete(true)
+			return
+		}
+		if dom, isFake := b.fakeIP.LookupDomain(dstIP); isFake && dom != "" {
+			if b.router.Decide(dom, "") == split.ActionBlock {
+				if b.gateway != nil {
+					b.gateway.RecordBlocked()
+				}
+				r.Complete(true)
+				return
+			}
+		} else if !IsFakeIP(dstIP) {
+			if ch := b.router.LookupCachedDomain(dstIP.String()); ch != "" && b.router.Decide(ch, dstIP.String()) == split.ActionBlock {
+				if b.gateway != nil {
+					b.gateway.RecordBlocked()
+				}
+				r.Complete(true)
+				return
+			}
+		}
+	}
 	if (id.LocalPort == 853 && (b.strictEncryptedDNS.Load() || (b.router != nil && b.router.BlockAdsEnabled()))) ||
 		(b.blockWebRTCStun.Load() && isWebRTCStunPort(id.LocalPort)) ||
 		(b.blockLocalProbes.Load() && isLocalProbePort(id.LocalPort)) {
@@ -1222,6 +1328,20 @@ func (b *Bridge) handleTCPForward(r *tcp.ForwarderRequest) {
 		if b.router != nil && !IsFakeIP(dstIP) {
 			cachedHost = b.router.LookupCachedDomain(dstIP.String())
 		}
+		if cachedHost == "" {
+			if cliAddr, cliOK := netip.AddrFromSlice(id.RemoteAddress.AsSlice()); cliOK {
+				// Populate IP->package cache asynchronously so uncached TCP connections never stall on Binder IPC.
+				if netbridge.LookupRecentIPPackage(dstIP.String()) == "" {
+					srcStr := cliAddr.Unmap().String()
+					srcPort := int(id.RemotePort)
+					dstStr := dstIP.String()
+					dstPort := int(id.LocalPort)
+					go func() {
+						_ = netbridge.ResolveConnectionOwnerPackage(6, srcStr, srcPort, dstStr, dstPort)
+					}()
+				}
+			}
+		}
 		if ok := b.gateway.RelayStreamWithFailover(b.ctx, clientConn, clientConn, cachedHost, dstIP.String(), targetAddr, -1, nil); !ok {
 			// Force immediate TCP RST on failed/blocked dial so messengers (Telegram) & browsers
 			// reconnect instantaneously through fresh sockets instead of stalling on FIN/TIME_WAIT!
@@ -1240,10 +1360,13 @@ func (b *Bridge) handleUDPForward(r *udp.ForwarderRequest) {
 	dstIP = dstIP.Unmap()
 	dstPort := id.LocalPort
 
-	if (dstPort == 443 && b.blockQUIC.Load()) ||
+	if (dstPort == 443 && (b.blockQUIC.Load() || (b.router != nil && b.router.BlockAdsEnabled() && split.IsKnownDoHResolverIP(dstIP.String())))) ||
 		(dstPort == 853 && (b.strictEncryptedDNS.Load() || (b.router != nil && b.router.BlockAdsEnabled()))) ||
 		(b.blockWebRTCStun.Load() && isWebRTCStunPort(dstPort)) ||
 		(b.blockLocalProbes.Load() && isLocalProbePort(dstPort)) {
+		if dstPort == 853 || (dstPort == 443 && split.IsKnownDoHResolverIP(dstIP.String())) {
+			b.privateDnsBlocked.Add(1)
+		}
 		if b.gateway != nil {
 			b.gateway.RecordBlocked()
 		}
@@ -1306,9 +1429,7 @@ func (b *Bridge) handleDNS(clientConn *gonet.UDPConn) {
 	}
 
 	// Instant IPv6 AAAA -> empty NODATA so apps immediately pick IPv4 inside the OpenVPN tunnel!
-	// Strip HTTPS (65) / SVCB (64) records when dnsStripHTTPSECH is enabled so Chromium/YouTube
-	// avoid ECH / HTTP/3 alpn="h3" stalls and expose clean TCP+TLS SNI.
-	if domain != "" && (qtype == dnsmessage.TypeAAAA || (b.dnsStripHTTPSECH.Load() && (qtype == dnsmessage.Type(65) || qtype == dnsmessage.Type(64)))) {
+	if domain != "" && qtype == dnsmessage.TypeAAAA {
 		if nodata := buildEmptyDNSReply(hdr.ID, q, dnsmessage.RCodeSuccess); len(nodata) > 0 {
 			_, _ = clientConn.Write(nodata)
 			return
@@ -1326,6 +1447,11 @@ func (b *Bridge) handleDNS(clientConn *gonet.UDPConn) {
 	useDirect := false
 	if b.router != nil && domain != "" {
 		dec := b.router.Decide(domain, "")
+		if dec != split.ActionBlock && b.router.BlockAdsEnabled() {
+			if split.ObserveAdWaterfall(domain, "", time.Now()) {
+				dec = split.ActionBlock
+			}
+		}
 		if dec == split.ActionBlock {
 			if blocked := buildEmptyDNSReply(hdr.ID, q, dnsmessage.RCodeNameError); len(blocked) > 0 {
 				_, _ = clientConn.Write(blocked)
@@ -1337,6 +1463,22 @@ func (b *Bridge) handleDNS(clientConn *gonet.UDPConn) {
 		}
 		if dec == split.ActionDirect {
 			useDirect = true
+		}
+	}
+
+	// Granular Type 65 HTTPS / Type 64 SVCB filtering: resolve normally and strip only ECH / HTTP3 ALPN / IPv6 hints
+	// while keeping IPv4 hints & HTTP/2 ALPN intact instead of returning blank NODATA.
+	if domain != "" && (qtype == dnsmessage.Type(65) || qtype == dnsmessage.Type(64)) && (b.dnsStripHTTPSECH.Load() || b.blockQUIC.Load()) {
+		resp, rerr := b.resolveAndCacheDNS(query, strings.ToLower(domain)+":"+strconv.Itoa(int(qtype)), domain, useDirect)
+		if rerr == nil && len(resp) >= 12 {
+			if cleaned, ok := FilterHTTPSRecordWire(resp, b.blockQUIC.Load(), b.dnsStripHTTPSECH.Load(), true); ok && len(cleaned) >= 12 {
+				_, _ = clientConn.Write(cleaned)
+				return
+			}
+		}
+		if nodata := buildEmptyDNSReply(hdr.ID, q, dnsmessage.RCodeSuccess); len(nodata) > 0 {
+			_, _ = clientConn.Write(nodata)
+			return
 		}
 	}
 
@@ -2078,18 +2220,48 @@ func (b *Bridge) handleGenericUDP(clientConn *gonet.UDPConn, dstIP string, dstPo
 	firstPayload := append([]byte(nil), firstBuf[:firstN]...)
 	udpBufPool.Put(firstBP)
 
+	// Asynchronous API 29+ UID->Package attribution + early class detection on generic UDP flows.
+	udpClass := split.ClassDefault
+	if cliHost, cliPortStr, perr := net.SplitHostPort(clientConn.RemoteAddr().String()); perr == nil {
+		if cliPort, cerr := strconv.Atoi(cliPortStr); cerr == nil && cliPort > 0 {
+			if pkg := netbridge.ResolveConnectionOwnerPackage(17, cliHost, cliPort, dstIP, dstPort); pkg != "" {
+				if ac := split.ClassifyApp(pkg, true); ac != split.ClassDefault {
+					udpClass = ac
+				}
+			}
+		}
+	}
+
 	var up net.Conn
 	var err error
+	usedSlot := -1
 	directDialer := net.Dialer{Timeout: 4 * time.Second}
 	if action == split.ActionDirect {
 		up, err = directDialer.DialContext(b.ctx, "udp", target)
 	} else {
-		slots := b.pool.OrderedUDPVoiceSlots()
+		var slots []int
+		if udpClass == split.ClassVoiceGame {
+			slots = b.pool.OrderedUDPVoiceSlots()
+		} else {
+			hostOrIP := fakeDom
+			if hostOrIP == "" {
+				hostOrIP = dstIP
+			}
+			slots = b.pool.OrderedSlotsForClass(hostOrIP, udpClass, split.LoadBalanceBalanced)
+		}
+		if len(slots) == 0 {
+			slots = b.pool.OrderedUDPVoiceSlots()
+		}
 		if len(slots) == 0 {
 			slots = b.pool.OrderedHealthySlots()
 		}
 		if len(slots) > 0 {
-			up, err = b.pool.DialSlot(b.ctx, slots[0], "udp", target)
+			// Sticky UDP pinning: dial slots[0] directly and keep active match/VoIP session pinned to one Exit IP.
+			usedSlot = slots[0]
+			up, err = b.pool.DialSlot(b.ctx, usedSlot, "udp", target)
+			if err == nil && udpClass != split.ClassDefault {
+				b.pool.RecordAdaptation(udpClass, usedSlot)
+			}
 		} else if !b.killSwitch.Load() {
 			up, err = directDialer.DialContext(b.ctx, "udp", target)
 		} else {
@@ -2109,6 +2281,10 @@ func (b *Bridge) handleGenericUDP(clientConn *gonet.UDPConn, dstIP string, dstPo
 		bp := udpBufPool.Get().(*[]byte)
 		defer udpBufPool.Put(bp)
 		buf := *bp
+		pktLens := [4]int{len(firstPayload)}
+		var intervalsMs [3]int64
+		pktCount := 1
+		lastPktAt := time.Now()
 		for {
 			_ = clientConn.SetReadDeadline(time.Now().Add(25 * time.Second))
 			n, err := clientConn.Read(buf)
@@ -2120,6 +2296,19 @@ func (b *Bridge) handleGenericUDP(clientConn *gonet.UDPConn, dstIP string, dstPo
 					b.gateway.RecordBlocked()
 				}
 				continue
+			}
+			if pktCount < 4 {
+				now := time.Now()
+				intervalsMs[pktCount-1] = now.Sub(lastPktAt).Milliseconds()
+				pktLens[pktCount] = n
+				lastPktAt = now
+				pktCount++
+				if pktCount == 4 && udpClass == split.ClassDefault && usedSlot >= 0 {
+					if earlyCls := split.ClassifyEarlyUDP(pktLens[:], intervalsMs[:]); earlyCls != split.ClassDefault {
+						udpClass = earlyCls
+						b.pool.RecordAdaptation(earlyCls, usedSlot)
+					}
+				}
 			}
 			if _, err := up.Write(buf[:n]); err != nil {
 				break

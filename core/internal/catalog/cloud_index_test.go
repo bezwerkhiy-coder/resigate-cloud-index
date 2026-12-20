@@ -108,3 +108,61 @@ func TestSignedIndexV1RoundTripTamperExpiryAndCompactSize(t *testing.T) {
 		t.Fatal("expected signed index RU package override to merge into GetActiveRUBypassConfig")
 	}
 }
+
+func TestSignedIndexSoftStaleGraceMirrorOrderAndTamperRejection(t *testing.T) {
+	if len(DefaultIndexURLs) < 2 || DefaultIndexURLs[0] == "" {
+		t.Fatalf("expected >=2 default index URLs")
+	}
+	if DefaultIndexURLs[0] != "https://raw.githubusercontent.com/bezwerkhiy-coder/resigate-cloud-index/index-data/index_v1.json.gz" {
+		t.Fatalf("expected raw.githubusercontent.com first in DefaultIndexURLs, got %q", DefaultIndexURLs[0])
+	}
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("keygen: %v", err)
+	}
+	now := time.Now().Unix()
+	// Snapshot expired 12h ago (inside 72h soft-stale grace).
+	idx := &SignedIndexV1{
+		Version:         IndexVersion1,
+		GeneratedAtUnix: now - 18*3600,
+		ExpiresAtUnix:   now - 12*3600,
+		Nodes: []IndexNode{{
+			ID:     "198.51.100.77:443",
+			IP:     "198.51.100.77",
+			Port:   443,
+			Proto:  "tcp",
+			CC:     "DE",
+			PKIRef: PKIRefVPNGateDefault,
+		}},
+	}
+	if err := SignIndex(idx, priv); err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	gz, err := MarshalSignedIndexGzip(idx)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	// Strict verify must still reject expired snapshot.
+	if _, err := VerifyAndDecodeIndex(gz, []ed25519.PublicKey{pub}, now); err == nil {
+		t.Fatal("strict VerifyAndDecodeIndex must reject expired snapshot")
+	}
+	// Soft-stale grace (72h) must accept cryptographically valid snapshot and mark stale=true.
+	dec, stale, err := VerifyAndDecodeIndexWithGrace(gz, []ed25519.PublicKey{pub}, now, CloudIndexSoftStaleGrace)
+	if err != nil || !stale || dec == nil || len(dec.Nodes) != 1 {
+		t.Fatalf("expected soft-stale acceptance, got stale=%v err=%v", stale, err)
+	}
+	// Beyond 72h grace must be rejected.
+	if _, _, err := VerifyAndDecodeIndexWithGrace(gz, []ed25519.PublicKey{pub}, idx.ExpiresAtUnix+int64((73*time.Hour).Seconds()), CloudIndexSoftStaleGrace); err == nil {
+		t.Fatal("expected snapshot older than 72h grace to be rejected")
+	}
+	// Tampered signature inside 72h grace must STILL be rejected!
+	tampered := *idx
+	tampered.Nodes = append([]IndexNode(nil), idx.Nodes...)
+	tampered.Nodes[0].IP = "203.0.113.99"
+	tamperedGz, _ := MarshalSignedIndexGzip(&tampered)
+	if _, _, err := VerifyAndDecodeIndexWithGrace(tamperedGz, []ed25519.PublicKey{pub}, now, CloudIndexSoftStaleGrace); err == nil {
+		t.Fatal("expected tampered snapshot inside soft-stale grace to fail Ed25519 check")
+	}
+}

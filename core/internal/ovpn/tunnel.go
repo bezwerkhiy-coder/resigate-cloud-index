@@ -16,6 +16,7 @@ import (
 
 	"github.com/apex/log"
 	"github.com/apex/log/handlers/discard"
+	"resigate/core/internal/netbridge"
 	"resigate/core/third_party/minivpn/pkg/config"
 	"resigate/core/third_party/minivpn/pkg/tunnel"
 )
@@ -180,11 +181,12 @@ func Start(ctx context.Context, opts DialOptions) (*Tunnel, error) {
 	}
 	dialer := opts.UnderlyingDialer
 	if dialer == nil {
-		dialer = &net.Dialer{
+		nd := &net.Dialer{
 			Timeout:   dialTimeout,
 			KeepAlive: 15 * time.Second,
 			Control:   socketControl,
 		}
+		dialer = netbridge.DialWithNetBinding(ctx, nd, socketControl)
 	}
 	rawDialer := dialer
 

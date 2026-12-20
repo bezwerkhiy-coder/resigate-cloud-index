@@ -1,15 +1,23 @@
 package engine
 
 import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"resigate/core/internal/catalog"
+	"resigate/core/internal/pool"
 	"resigate/core/internal/scanner"
 )
 
@@ -369,8 +377,317 @@ func TestHandleWarpSlotDiedCleansNodeDeletesAccountsAndDemotesEndpoint(t *testin
 	if len(failed) != 1 || failed[0] != "162.159.195.1:500" {
 		t.Fatalf("expected failed WARP endpoint recorded, got %v", failed)
 	}
-	if warpRegenBackoffSec(0) != 15 || warpRegenBackoffSec(1) != 45 || warpRegenBackoffSec(2) != 120 || warpRegenBackoffSec(3) != 600 {
+	if warpRegenBackoffSec(0) != 60 || warpRegenBackoffSec(1) != 300 || warpRegenBackoffSec(2) != 900 || warpRegenBackoffSec(3) != 1800 {
 		t.Fatalf("unexpected warpRegenBackoffSec progression: %d %d %d %d",
 			warpRegenBackoffSec(0), warpRegenBackoffSec(1), warpRegenBackoffSec(2), warpRegenBackoffSec(3))
 	}
 }
+
+func TestYouTube4KBlocksShadowCacheAndAdFreePingCap(t *testing.T) {
+	if got := maxHealthyAdFreeShadowPingMs(5000); got != 1200 {
+		t.Fatalf("expected 1200ms ping cap when main pool >= 2200 kbps, got %d", got)
+	}
+	if got := maxHealthyAdFreeShadowPingMs(1200); got != 1800 {
+		t.Fatalf("expected 1800ms ping cap when main pool < 2200 kbps, got %d", got)
+	}
+
+	eng := New()
+	cfg := DefaultConfig()
+	cfg.DataDir = t.TempDir()
+	cfg.Routing.YouTubeNoAds = false // explicit 4K mode
+	if eng.tryActivateShadowCache(context.Background(), cfg, nil, nil, nil, "", "mobile", 3*time.Second, nil, "", false) {
+		t.Fatalf("expected tryActivateShadowCache to return false in explicit 4K mode")
+	}
+}
+
+func TestLoadSignedIndexLogsBothOpenVPNAndCommunityCounts(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519 keygen: %v", err)
+	}
+	now := time.Now().Unix()
+	idx := &catalog.SignedIndexV1{
+		Version:         catalog.IndexVersion1,
+		GeneratedAtUnix: now,
+		ExpiresAtUnix:   now + 3600,
+		Nodes: []catalog.IndexNode{
+			{
+				ID:           "76.91.148.144:1810",
+				IP:           "76.91.148.144",
+				Port:         1810,
+				Proto:        "tcp",
+				CC:           "US",
+				Tier:         "GOLD",
+				CleanOracles: 5,
+				PingMs:       120,
+				SpeedKbps:    20000,
+				PKIRef:       catalog.PKIRefVPNGateDefault,
+			},
+			{
+				ID:            "vless-test-1",
+				IP:            "198.51.100.10",
+				Port:          443,
+				Proto:         "VLESS-WS",
+				CC:            "DE",
+				Tier:          "FAST",
+				TransportKind: "vless_xhttp",
+				URI:           "vless://11111111-1111-1111-1111-111111111111@198.51.100.10:443?encryption=none&security=tls&type=ws&path=%2Fws#de-ws",
+			},
+		},
+		RUBypassPackages: []string{"ru.sberbankmobile"},
+	}
+	if err := catalog.SignIndex(idx, priv); err != nil {
+		t.Fatalf("SignIndex: %v", err)
+	}
+	gz, err := catalog.MarshalSignedIndexGzip(idx)
+	if err != nil {
+		t.Fatalf("MarshalSignedIndexGzip: %v", err)
+	}
+	dir := t.TempDir()
+	idxPath := filepath.Join(dir, "test_index.json.gz")
+	if err := os.WriteFile(idxPath, gz, 0o600); err != nil {
+		t.Fatalf("write index: %v", err)
+	}
+
+	eng := New()
+	cfg := DefaultConfig()
+	cfg.DataDir = dir
+	cfg.Filter.IndexPath = idxPath
+	cfg.Filter.IndexPublicKeyHex = hex.EncodeToString(pub)
+
+	nodes := eng.loadSignedIndexNodes(cfg)
+	if len(nodes) != 1 {
+		t.Fatalf("expected 1 OpenVPN node, got %d", len(nodes))
+	}
+	eng.mu.RLock()
+	commCnt := len(eng.indexCommunityURIs)
+	eng.mu.RUnlock()
+	if commCnt != 1 {
+		t.Fatalf("expected 1 indexCommunityURI, got %d", commCnt)
+	}
+	eng.logMu.Lock()
+	var found bool
+	for _, l := range eng.logs {
+		if strings.Contains(l.Message, "1 OpenVPN + 1 VLESS/HY2") {
+			found = true
+			break
+		}
+	}
+	eng.logMu.Unlock()
+	if !found {
+		t.Fatalf("expected catalog log to report both OpenVPN and VLESS/HY2 counts")
+	}
+}
+
+func TestYouTubeHuntMinIntervalBackoffAndDeepWakeFlag(t *testing.T) {
+	// Normal device backoff progression: 45s -> 180s -> 360s -> 600s
+	if got := youtubeHuntMinIntervalSec(false, 0); got != 45 {
+		t.Fatalf("expected 45s for normal streak=0, got %d", got)
+	}
+	if got := youtubeHuntMinIntervalSec(false, 1); got != 180 {
+		t.Fatalf("expected 180s for normal streak=1, got %d", got)
+	}
+	if got := youtubeHuntMinIntervalSec(false, 2); got != 360 {
+		t.Fatalf("expected 360s for normal streak=2, got %d", got)
+	}
+	if got := youtubeHuntMinIntervalSec(false, 5); got != 600 {
+		t.Fatalf("expected 600s for normal streak=5, got %d", got)
+	}
+	// LowRAM TV backoff progression: 45s -> 240s -> 600s -> 900s
+	if got := youtubeHuntMinIntervalSec(true, 1); got != 240 {
+		t.Fatalf("expected 240s for lowRam streak=1, got %d", got)
+	}
+	if got := youtubeHuntMinIntervalSec(true, 2); got != 600 {
+		t.Fatalf("expected 600s for lowRam streak=2, got %d", got)
+	}
+	if got := youtubeHuntMinIntervalSec(true, 14); got != 900 {
+		t.Fatalf("expected 900s for lowRam streak=14, got %d", got)
+	}
+
+	// Verify SetPowerState records screenOffUnix and arms deepWakeFlag after >=10min sleep,
+	// and Stop() cleanly resets both fields.
+	eng := New()
+	eng.mu.Lock()
+	eng.running = true
+	eng.screenOn = true
+	eng.mu.Unlock()
+
+	eng.SetPowerState("wifi", false)
+	if eng.screenOffUnix.Load() == 0 {
+		t.Fatal("expected screenOffUnix to be recorded on screen off")
+	}
+	// Simulate 15-minute overnight sleep.
+	eng.screenOffUnix.Store(time.Now().Unix() - 900)
+	eng.SetPowerState("wifi", true)
+	// NotifyWakeup returns early when pool==nil, so deepWakeFlag remains armed for inspection.
+	if !eng.deepWakeFlag.Load() {
+		t.Fatal("expected deepWakeFlag to be set after >=10min screen-off wakeup")
+	}
+	eng.Stop()
+	if eng.screenOffUnix.Load() != 0 || eng.deepWakeFlag.Load() {
+		t.Fatalf("expected Stop() to clear sleep flags, got off=%d deep=%v",
+			eng.screenOffUnix.Load(), eng.deepWakeFlag.Load())
+	}
+}
+
+func TestYouTubeTripleEngineRUIsolationCacheAndHonestStatus(t *testing.T) {
+	// 1. SignedIndexV1 with RU AdFreeYT OpenVPN + VLESS MUST stay isolated in shadow lists only.
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519 keygen: %v", err)
+	}
+	now := time.Now().Unix()
+	idx := &catalog.SignedIndexV1{
+		Version:         catalog.IndexVersion1,
+		GeneratedAtUnix: now,
+		ExpiresAtUnix:   now + 3600,
+		Nodes: []catalog.IndexNode{
+			{
+				ID:           "198.51.100.2:443",
+				IP:           "198.51.100.2",
+				Port:         443,
+				Proto:        "tcp",
+				CC:           "DE",
+				Tier:         "GOLD",
+				CleanOracles: 5,
+				PingMs:       60,
+				SpeedKbps:    25000,
+				PKIRef:       catalog.PKIRefVPNGateDefault,
+			},
+			{
+				ID:           "198.51.100.99:443",
+				IP:           "198.51.100.99",
+				Port:         443,
+				Proto:        "tcp",
+				CC:           "RU",
+				Tier:         "FAST",
+				PingMs:       35,
+				SpeedKbps:    15000,
+				AdFreeYT:     true,
+				PKIRef:       catalog.PKIRefVPNGateDefault,
+			},
+			{
+				ID:            "vless-ru-shadow",
+				IP:            "198.51.100.77",
+				Port:          443,
+				Proto:         "VLESS-WS",
+				CC:            "RU",
+				Tier:          "FAST",
+				AdFreeYT:      true,
+				TransportKind: "vless_xhttp",
+				URI:           "vless://22222222-2222-2222-2222-222222222222@198.51.100.77:443?encryption=none&security=tls&type=ws&path=%2Fws#ru-yt",
+			},
+		},
+	}
+	if err := catalog.SignIndex(idx, priv); err != nil {
+		t.Fatalf("SignIndex: %v", err)
+	}
+	gz, err := catalog.MarshalSignedIndexGzip(idx)
+	if err != nil {
+		t.Fatalf("MarshalSignedIndexGzip: %v", err)
+	}
+	dir := t.TempDir()
+	idxPath := filepath.Join(dir, "ru_iso_index.json.gz")
+	if err := os.WriteFile(idxPath, gz, 0o600); err != nil {
+		t.Fatalf("write index: %v", err)
+	}
+
+	eng := New()
+	cfg := DefaultConfig()
+	cfg.DataDir = dir
+	cfg.Filter.IndexPath = idxPath
+	cfg.Filter.IndexPublicKeyHex = hex.EncodeToString(pub)
+
+	generalNodes := eng.loadSignedIndexNodes(cfg)
+	if len(generalNodes) != 1 || generalNodes[0].ExitCountryCC != "DE" {
+		t.Fatalf("expected ONLY DE node in general index load, got %d nodes", len(generalNodes))
+	}
+	eng.mu.RLock()
+	commLen := len(eng.indexCommunityURIs)
+	shOVPNLen := len(eng.indexShadowYTOvpn)
+	shProxyLen := len(eng.indexShadowYTProxies)
+	eng.mu.RUnlock()
+	if commLen != 0 {
+		t.Fatalf("RU VLESS node leaked into indexCommunityURIs (len=%d)", commLen)
+	}
+	if shOVPNLen != 1 || shProxyLen != 1 {
+		t.Fatalf("expected 1 RU shadow OVPN + 1 RU shadow Proxy, got ovpn=%d proxy=%d", shOVPNLen, shProxyLen)
+	}
+
+	// 2. Modular ProxyURI shadow cache round-trip + auto-purge of stale BY/MD entries.
+	validVLESS := scanner.ProbedNode{
+		Candidate: catalog.Candidate{
+			ID:           "vless:198.51.100.55:443",
+			EntryIP:      "198.51.100.55",
+			Port:         443,
+			Proto:        "VLESS-WS",
+			Source:       "community",
+			CountryShort: "AL",
+			ProxyURI:     "vless://33333333-3333-3333-3333-333333333333@198.51.100.55:443?encryption=none&security=tls&type=ws#al-yt",
+		},
+		ExitIP:        "198.51.100.55",
+		ExitCountryCC: "AL",
+		SpeedKbps:     9500,
+		AdFreeYT:      true,
+		ProbedAt:      time.Now(),
+	}
+	staleBY := validVLESS
+	staleBY.ExitIP = "198.51.100.66"
+	staleBY.ExitCountryCC = "BY"
+	staleBY.Candidate.EntryIP = "198.51.100.66"
+	staleBY.Candidate.ProxyURI = "vless://44444444-4444-4444-4444-444444444444@198.51.100.66:443?encryption=none&security=tls&type=ws#by-yt"
+	eng.saveShadowYouTubeCache(cfg, staleBY)
+	eng.saveShadowYouTubeCache(cfg, validVLESS)
+	loaded := eng.loadShadowYouTubeCache(cfg, nil)
+	if len(loaded) != 1 || loaded[0].ExitCountryCC != "AL" || loaded[0].Candidate.ProxyURI == "" {
+		t.Fatalf("expected only AL ProxyURI cached (BY purged), got %+v", loaded)
+	}
+
+	// 3. Honest Snapshot().YouTubeStatus: "no_adfree_found" when YouTubeNoAds=true and no ad-free shadow is active.
+	p := pool.New(pool.Config{MaxSlots: 2})
+	defer p.Close()
+	mainTun := &fakeEngineSlot{id: 1, ep: "198.51.100.2:443", proto: "TCP", alive: true}
+	p.AttachExternalSlot(generalNodes[0], mainTun, true)
+	p.PinBestExistingYouTubeSlot(true)
+
+	eng.mu.Lock()
+	eng.running = true
+	eng.cfg.Routing.YouTubeNoAds = true
+	eng.pool = p
+	eng.mu.Unlock()
+	snap := eng.Snapshot()
+	if snap.YouTubeStatus != "no_adfree_found" {
+		t.Fatalf("expected honest youtubeStatus=no_adfree_found without ad-free shadow, got %q", snap.YouTubeStatus)
+	}
+	shTun := &fakeEngineSlot{id: 2, ep: "198.51.100.77:443", proto: "VLESS-WS", alive: true}
+	p.AdoptYouTubeTunnel(validVLESS, shTun)
+	snap2 := eng.Snapshot()
+	if snap2.YouTubeStatus != "ad_free" || !snap2.YouTubeShadow || snap2.YouTubeProto != "VLESS-WS" {
+		t.Fatalf("expected youtubeStatus=ad_free shadow=true proto=VLESS-WS, got status=%q shadow=%v proto=%q",
+			snap2.YouTubeStatus, snap2.YouTubeShadow, snap2.YouTubeProto)
+	}
+}
+
+type fakeEngineSlot struct {
+	id    uint64
+	ep    string
+	proto string
+	alive bool
+}
+
+func (f *fakeEngineSlot) ID() uint64                                         { return f.id }
+func (f *fakeEngineSlot) Endpoint() string                                   { return f.ep }
+func (f *fakeEngineSlot) MTU() int                                           { return 1400 }
+func (f *fakeEngineSlot) ProtocolBadge() string                              { return f.proto }
+func (f *fakeEngineSlot) TransportKind() string                              { return "community" }
+func (f *fakeEngineSlot) Stats() (uint64, uint64)                            { return 0, 0 }
+func (f *fakeEngineSlot) Alive() bool                                        { return f.alive }
+func (f *fakeEngineSlot) Done() <-chan struct{}                              { return make(chan struct{}) }
+func (f *fakeEngineSlot) SetPowerIdle(bool)                                  {}
+func (f *fakeEngineSlot) DialContext(context.Context, string, string) (net.Conn, error) {
+	return nil, context.Canceled
+}
+func (f *fakeEngineSlot) LookupHost(context.Context, string) ([]string, error) { return nil, context.Canceled }
+func (f *fakeEngineSlot) LookupIPv4Cached(string) ([4]byte, bool)                { return [4]byte{}, false }
+func (f *fakeEngineSlot) ProbeHealth(context.Context, []netip.Addr) (int, error) { return 42, nil }
+func (f *fakeEngineSlot) Close() error                                       { f.alive = false; return nil }

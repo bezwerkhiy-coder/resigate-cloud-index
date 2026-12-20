@@ -15,36 +15,40 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"resigate/core/internal/transport"
 )
 
-// DefaultCommunityFeedURLs lists live-verified public VLESS & Hysteria2 community sources
-// ordered by signal-to-noise ratio (pre-verified / filtered pools first, high-volume backups last).
+// DefaultCommunityFeedURLs lists live-verified public VLESS, Hysteria2 & Trojan community sources
+// ordered by signal-to-noise ratio (active GitHub filtered lists first, cyb-portal fallbacks after).
 var DefaultCommunityFeedURLs = []string{
-	"https://warp-gen.cyb-portal.org/CP-020",
-	"https://warp-gen.cyb-portal.org/CP-012",
-	"https://warp-gen.cyb-portal.org/CP-024",
-	"https://raw.githubusercontent.com/Au1rxx/free-vpn-subscriptions/main/output/v2ray-base64.txt",
-	"https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/hysteria2.txt",
-	"https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/vless.txt",
-	"https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/verified_configs.txt",
 	"https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt",
+	"https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/verified_configs.txt",
+	"https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/hysteria2.txt",
+	"https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/trojan.txt",
+	"https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/vless.txt",
+	"https://raw.githubusercontent.com/Au1rxx/free-vpn-subscriptions/main/output/v2ray-base64.txt",
 	"https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS_mobile.txt",
+	"https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/trojan.txt",
+	"https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Protocols/trojan.txt",
 	"https://raw.githubusercontent.com/free-nodes/v2rayfree/main/sub",
 	"https://raw.githubusercontent.com/V2RayRoot/V2RayConfig/main/Config/vless.txt",
 	"https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/vless.txt",
 	"https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Protocols/vless.txt",
 	"https://raw.githubusercontent.com/aneek0/goida-vpn-configs/main/githubmirror/26.txt",
+	"https://warp-gen.cyb-portal.org/CP-020",
+	"https://warp-gen.cyb-portal.org/CP-012",
+	"https://warp-gen.cyb-portal.org/CP-024",
 }
 
 // DefaultRUWhitelistFeedURLs lists specialized Russian mobile/CIDR whitelist bypass VLESS/HY2 feeds.
 var DefaultRUWhitelistFeedURLs = []string{
-	"https://warp-gen.cyb-portal.org/CP-007",
-	"https://warp-gen.cyb-portal.org/CP-042",
 	"https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
 	"https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-all.txt",
+	"https://warp-gen.cyb-portal.org/CP-007",
+	"https://warp-gen.cyb-portal.org/CP-042",
 }
 
 // UserSubscription configures a user-supplied subscription URL (Plain/Base64/Clash/Sing-box).
@@ -85,6 +89,8 @@ type ProxyCandidate struct {
 	WhitelistFeed bool   `json:"whitelistFeed,omitempty"`
 	Security      string `json:"security,omitempty"`      // reality | tls | none | quic
 	TransportType string `json:"transportType,omitempty"` // tcp | ws | xhttp | grpc | quic
+	AdFreeYT      bool   `json:"adFreeYt,omitempty"`      // verified Google GL unmonetized + 0 ads
+	CountryHint   string `json:"countryHint,omitempty"`   // ISO-2 country hint from index/cache/remark
 	DedupKey      string `json:"-"`
 }
 
@@ -155,10 +161,43 @@ func GitHubRawToJsDelivr(rawURL string) string {
 	return fmt.Sprintf("https://cdn.jsdelivr.net/gh/%s/%s@%s/%s", owner, repo, branch, rest)
 }
 
+type subETagEntry struct {
+	etag         string
+	lastModified string
+	body         []byte
+	meta         FetchSubscriptionMeta
+	savedAt      time.Time
+}
+
+var (
+	subCacheMu sync.RWMutex
+	subCache   = make(map[string]subETagEntry, 32)
+)
+
+func getSubCache(u string) (subETagEntry, bool) {
+	subCacheMu.RLock()
+	en, ok := subCache[u]
+	subCacheMu.RUnlock()
+	if !ok || time.Since(en.savedAt) > 6*time.Hour {
+		return subETagEntry{}, false
+	}
+	return en, true
+}
+
+func putSubCache(u string, en subETagEntry) {
+	subCacheMu.Lock()
+	if len(subCache) > 48 {
+		clear(subCache)
+	}
+	subCache[u] = en
+	subCacheMu.Unlock()
+}
+
 // FetchSubscription downloads a subscription payload via hybrid dual-path strategy:
 //  1. Direct HTTP (3.5s) — zero tunnel overhead when ISP allows direct access
 //  2. cdn.jsdelivr.net mirror (3.5s) for raw.githubusercontent.com URLs
 //  3. Active VPN pool fallback (7s) when operator blocks GitHub / subscription domain
+// Supports conditional ETag / If-Modified-Since caching to save mobile bandwidth on refreshes.
 func FetchSubscription(
 	ctx context.Context,
 	rawURL string,
@@ -168,6 +207,7 @@ func FetchSubscription(
 	if !strings.HasPrefix(strings.ToLower(u), "https://") && !strings.HasPrefix(strings.ToLower(u), "http://") {
 		return nil, FetchSubscriptionMeta{}, errors.New("subscription URL must start with http:// or https://")
 	}
+	cached, hasCached := getSubCache(u)
 
 	doFetch := func(targetURL string, timeout time.Duration, dialFn func(context.Context, string, string) (net.Conn, error)) ([]byte, FetchSubscriptionMeta, error) {
 		fCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -188,11 +228,22 @@ func FetchSubscription(
 		}
 		req.Header.Set("User-Agent", "v2rayN/6.60")
 		req.Header.Set("Accept", "*/*")
+		if hasCached {
+			if cached.etag != "" {
+				req.Header.Set("If-None-Match", cached.etag)
+			}
+			if cached.lastModified != "" {
+				req.Header.Set("If-Modified-Since", cached.lastModified)
+			}
+		}
 		resp, err := hc.Do(req)
 		if err != nil {
 			return nil, FetchSubscriptionMeta{}, err
 		}
 		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusNotModified && hasCached && len(cached.body) > 0 {
+			return cached.body, cached.meta, nil
+		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return nil, FetchSubscriptionMeta{}, fmt.Errorf("HTTP %d", resp.StatusCode)
 		}
@@ -204,6 +255,9 @@ func FetchSubscription(
 		meta := FetchSubscriptionMeta{
 			ProfileTitle: decodeProfileTitleHeader(resp.Header.Get("Profile-Title")),
 			UserInfo:     formatSubscriptionUserInfo(resp.Header.Get("Subscription-Userinfo")),
+		}
+		if etag, lm := strings.TrimSpace(resp.Header.Get("ETag")), strings.TrimSpace(resp.Header.Get("Last-Modified")); (etag != "" || lm != "") && len(body) > 0 && len(body) <= 2<<20 {
+			putSubCache(u, subETagEntry{etag: etag, lastModified: lm, body: body, meta: meta, savedAt: time.Now()})
 		}
 		return body, meta, nil
 	}
@@ -344,6 +398,10 @@ func FilterAndDedupeProxyURIs(uris []string, sourceName string, trusted bool, wh
 			if !IsSafePublicProxyHost(vc.Host, vc.Port) {
 				continue
 			}
+			dedupCred := hex.EncodeToString(vc.UUID[:])
+			if vc.TransportType == "ws" || vc.TransportType == "xhttp" || vc.TransportType == "grpc" {
+				dedupCred = dedupCred + "|" + strings.ToLower(vc.HostHeader) + "|" + vc.Path + "|" + strings.ToLower(vc.SNI)
+			}
 			cand = &ProxyCandidate{
 				URI:           vc.RawURI,
 				Protocol:      "vless",
@@ -355,7 +413,30 @@ func FilterAndDedupeProxyURIs(uris []string, sourceName string, trusted bool, wh
 				WhitelistFeed: whitelistFeed,
 				Security:      vc.Security,
 				TransportType: vc.TransportType,
-				DedupKey:      dedupHash("vless", vc.Host, vc.Port, hex.EncodeToString(vc.UUID[:]), vc.Security, vc.TransportType),
+				DedupKey:      dedupHash("vless", vc.Host, vc.Port, dedupCred, vc.Security, vc.TransportType),
+			}
+		case strings.HasPrefix(low, "trojan://"):
+			totalSeen++
+			tc, err := transport.ParseTrojanURI(clean)
+			if err != nil {
+				continue
+			}
+			if !IsSafePublicProxyHost(tc.Host, tc.Port) {
+				continue
+			}
+			dedupCred := string(tc.PasswordHash[:16]) + "|" + strings.ToLower(tc.HostHeader) + "|" + tc.Path
+			cand = &ProxyCandidate{
+				URI:           tc.RawURI,
+				Protocol:      "trojan",
+				Host:          tc.Host,
+				Port:          tc.Port,
+				Remark:        tc.Remark,
+				SourceName:    sourceName,
+				Trusted:       trusted,
+				WhitelistFeed: whitelistFeed,
+				Security:      "tls",
+				TransportType: tc.TransportType,
+				DedupKey:      dedupHash("trojan", tc.Host, tc.Port, dedupCred, "tls", tc.TransportType),
 			}
 		case strings.HasPrefix(low, "hy2://"), strings.HasPrefix(low, "hysteria2://"):
 			totalSeen++
@@ -408,10 +489,16 @@ func FilterAndDedupeProxyURIs(uris []string, sourceName string, trusted bool, wh
 		if _, dup := seen[cand.DedupKey]; dup {
 			continue
 		}
-		// Cap /24 subnet dominance on untrusted public feeds to max 3 nodes so one farm cannot dominate scanning.
+		// Cap /24 subnet dominance on untrusted public feeds so one VPS farm cannot dominate scanning,
+		// while allowing higher diversity (up to 12) for CDN-fronted ws/xhttp/grpc endpoints that share anycast IPs.
 		if !trusted {
 			if pfx := ipv4Prefix24(cand.Host); pfx != "" {
-				if subnetCount[pfx] >= 3 {
+				isCDN := cand.Security == "tls" && (cand.TransportType == "ws" || cand.TransportType == "xhttp" || cand.TransportType == "grpc")
+				capPer24 := 3
+				if isCDN {
+					capPer24 = 12
+				}
+				if subnetCount[pfx] >= capPer24 {
 					continue
 				}
 				subnetCount[pfx]++
@@ -469,7 +556,8 @@ func extractProxyURILines(text string) []string {
 		}
 		low := strings.ToLower(s)
 		if strings.HasPrefix(low, "vless://") || strings.HasPrefix(low, "hy2://") ||
-			strings.HasPrefix(low, "hysteria2://") || strings.HasPrefix(low, "webtunnel://") {
+			strings.HasPrefix(low, "hysteria2://") || strings.HasPrefix(low, "trojan://") ||
+			strings.HasPrefix(low, "webtunnel://") {
 			// Strip trailing whitespace-delimited comments if any
 			if sp := strings.IndexAny(s, " \t"); sp > 0 && !strings.Contains(s[:sp], "#") {
 				s = s[:sp]
@@ -592,6 +680,44 @@ func parseSingboxJSONToURIs(raw []byte) []string {
 				q.Set("obfs-password", ob.Obfs.Password)
 			}
 			u := fmt.Sprintf("hy2://%s@%s?%s#%s",
+				url.User(ob.Password).String(),
+				net.JoinHostPort(ob.Server, strconv.Itoa(ob.ServerPort)),
+				q.Encode(),
+				url.PathEscape(ob.Tag))
+			out = append(out, u)
+		case "trojan":
+			if ob.Password == "" {
+				continue
+			}
+			q := url.Values{}
+			if ob.TLS != nil {
+				if ob.TLS.ServerName != "" {
+					q.Set("sni", ob.TLS.ServerName)
+				}
+				if ob.TLS.Insecure {
+					q.Set("allowInsecure", "1")
+				}
+				if ob.TLS.UTLS != nil && ob.TLS.UTLS.Fingerprint != "" {
+					q.Set("fp", ob.TLS.UTLS.Fingerprint)
+				}
+			}
+			tt := "tcp"
+			if ob.Transport != nil && ob.Transport.Type != "" {
+				tt = strings.ToLower(ob.Transport.Type)
+				if ob.Transport.Path != "" {
+					q.Set("path", ob.Transport.Path)
+				}
+				if ob.Transport.ServiceName != "" {
+					q.Set("serviceName", ob.Transport.ServiceName)
+				}
+				if h := ob.Transport.Headers["Host"]; h != "" {
+					q.Set("host", h)
+				} else if hs, ok := ob.Transport.Host.(string); ok && hs != "" {
+					q.Set("host", hs)
+				}
+			}
+			q.Set("type", tt)
+			u := fmt.Sprintf("trojan://%s@%s?%s#%s",
 				url.User(ob.Password).String(),
 				net.JoinHostPort(ob.Server, strconv.Itoa(ob.ServerPort)),
 				q.Encode(),
@@ -763,6 +889,37 @@ func clashMapToURI(m map[string]string) string {
 			q.Set("obfs-password", m["obfs-password"])
 		}
 		return fmt.Sprintf("hy2://%s@%s?%s#%s",
+			url.User(pass).String(),
+			net.JoinHostPort(server, strconv.Itoa(port)),
+			q.Encode(),
+			url.PathEscape(name))
+	case "trojan":
+		pass := strings.TrimSpace(m["password"])
+		if pass == "" {
+			return ""
+		}
+		q := url.Values{}
+		if sni := firstNonEmpty(m["sni"], m["servername"]); sni != "" {
+			q.Set("sni", sni)
+		}
+		if fp := firstNonEmpty(m["client-fingerprint"], m["fp"]); fp != "" {
+			q.Set("fp", fp)
+		}
+		netw := strings.ToLower(firstNonEmpty(m["network"], "tcp"))
+		q.Set("type", netw)
+		if p := strings.TrimSpace(m["path"]); p != "" {
+			q.Set("path", p)
+		}
+		if svc := strings.TrimSpace(m["grpc-service-name"]); svc != "" {
+			q.Set("serviceName", svc)
+		}
+		if h := strings.TrimSpace(m["host"]); h != "" {
+			q.Set("host", h)
+		}
+		if strings.EqualFold(m["skip-cert-verify"], "true") {
+			q.Set("allowInsecure", "1")
+		}
+		return fmt.Sprintf("trojan://%s@%s?%s#%s",
 			url.User(pass).String(),
 			net.JoinHostPort(server, strconv.Itoa(port)),
 			q.Encode(),

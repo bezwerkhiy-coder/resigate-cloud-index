@@ -3,6 +3,7 @@ package scanner
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"resigate/core/internal/catalog"
 	"resigate/core/internal/ovpn"
 	"resigate/core/internal/split"
+	"resigate/core/internal/transport"
 )
 
 var (
@@ -176,10 +178,13 @@ type Config struct {
 	TCPTimeout         time.Duration // Phase 2 TCP/UDP reachability timeout (default 1.8s)
 	ProbeTimeout       time.Duration // Phase 3 handshake + in-tunnel test timeout (default 10s)
 	KeepaliveInterval    time.Duration // Tunnel keepalive tailored to battery/cellular/TV profile
-	PreferNoAdsYouTube   bool          // Boost clean YouTube ad-free regions (AL/MD/GE/AM)
-	MinAdFreeYouTubeKbps int           // Minimum kbps for ad-free YouTube shadow preference (0 -> default 1200; TV uses 4000)
-	ExcludeExitIP        string        // Skip this exit IP during degraded-shadow re-hunt
+	PreferNoAdsYouTube    bool                     // Boost clean YouTube ad-free regions (AL/MM/MN/KH/LA/RU)
+	MinAdFreeYouTubeKbps  int                      // Minimum kbps for ad-free YouTube shadow preference (0 -> default 1200; TV uses 4000)
+	ExcludeExitIP         string                   // Skip this exit IP during degraded-shadow re-hunt
+	ShadowOVPNCandidates  []catalog.Candidate      // Extra pre-verified/cloud-index OpenVPN shadow YouTube candidates
+	ShadowProxyCandidates []catalog.ProxyCandidate // Modular VLESS/Hysteria2/Trojan candidates for multi-protocol YouTube hunt
 	AllowFastTier        bool                  // Smart Tier Routing: allow functional FAST (datacenter) nodes into pool
+	SkipOracles          bool                  // When true, skip 5-oracle reputation checks (functional check still runs)
 	SYNPacingPerSec      int                   // Track A5: optional TCP SYN rate cap on cellular LTE (0 = unlimited)
 	SYNPacingBurst       int                   // Track A5: initial immediate SYN burst before token-bucket pacing kicks in
 	InterleaveSubnets    bool                  // Track A5: spread consecutive dials across /16 prefixes and ports inside priority bands
@@ -391,6 +396,7 @@ func Run(ctx context.Context, cfg Config, bl *catalog.Blacklist) ([]ProbedNode, 
 					oracleCache,
 					&cacheMu,
 					&oracleViaTun,
+					cfg.SkipOracles,
 				)
 				cancel()
 				if !isUDP {
@@ -687,6 +693,7 @@ func probeAndVerifySingle(
 	oracleCache map[string]ReputationReport,
 	cacheMu *sync.Mutex,
 	oracleViaTun *atomic.Bool,
+	skipOracles bool,
 ) (*ProbedNode, *ovpn.Tunnel, bool, error) {
 	if keepaliveInterval <= 0 {
 		keepaliveInterval = 4 * time.Second
@@ -751,6 +758,16 @@ func probeAndVerifySingle(
 	}()
 	go func() {
 		defer pwg.Done()
+		if skipOracles {
+			baseRep = ReputationReport{
+				ExitIP:           info.Query,
+				Tier:             "SILVER",
+				CleanCount:       0,
+				TotalCount:       0,
+				FunctionalDetail: "Проверка 5 оракулов отключена",
+			}
+			return
+		}
 		cacheMu.Lock()
 		cachedRep, cached := oracleCache[info.Query]
 		cacheMu.Unlock()
@@ -842,6 +859,23 @@ func ProbeSingleCandidate(
 	cacheMu *sync.Mutex,
 	oracleViaTun *atomic.Bool,
 ) (*ProbedNode, *ovpn.Tunnel, error) {
+	return ProbeSingleCandidateWithOptions(ctx, cand, targetURL, dpiStrategy, keepaliveInterval, dnsServers, directHTTP, bl, oracleCache, cacheMu, oracleViaTun, false)
+}
+
+func ProbeSingleCandidateWithOptions(
+	ctx context.Context,
+	cand catalog.Candidate,
+	targetURL string,
+	dpiStrategy string,
+	keepaliveInterval time.Duration,
+	dnsServers []netip.Addr,
+	directHTTP *http.Client,
+	bl *catalog.Blacklist,
+	oracleCache map[string]ReputationReport,
+	cacheMu *sync.Mutex,
+	oracleViaTun *atomic.Bool,
+	skipOracles bool,
+) (*ProbedNode, *ovpn.Tunnel, error) {
 	if targetURL == "" {
 		targetURL = "https://www.google.com/generate_204"
 	}
@@ -889,7 +923,7 @@ func ProbeSingleCandidate(
 
 	node, tun, _, err := probeAndVerifySingle(
 		ctx, cand, pingMs, targetURL, dpiStrategy, keepaliveInterval, dnsServers,
-		directHTTP, bl, oracleCache, cacheMu, oracleViaTun,
+		directHTTP, bl, oracleCache, cacheMu, oracleViaTun, skipOracles,
 	)
 	if err != nil {
 		if tun != nil {
@@ -1371,11 +1405,21 @@ func SelectBestYouTubeNodeWithMin(adFree, turbo *ProbedNode, preferNoAds bool, m
 	return turbo, false
 }
 
-// RunYouTubeHunt scans cached/live catalog candidates strictly for the isolated Shadow YouTube Pool:
-// prioritizing Russia (no YouTube ads) + clean ad-free countries (AL/MD/GE/AM) alongside high-speed relays,
-// enforcing full 3-stage verification (generate_204 + ytimg thumbnail + real >64KB googlevideo.com CDN stream
-// download via InnerTube API) so TSPU-blocked Russian nodes are rejected and non-YouTube traffic never touches them.
-func RunYouTubeHunt(ctx context.Context, cfg Config, bl *catalog.Blacklist) (node *ProbedNode, liveTun *ovpn.Tunnel, adFree bool, err error) {
+// isYouTubeGeoAdFree uses Google's own INNERTUBE_CONTEXT_GL as the authoritative ground truth
+// when present (so foreign VPS / Cloudflare WARP egress geolocated by Google to RU/AL passes,
+// while monetized GL values like US/DE/BY/MD are always rejected even if ip-api reports AL).
+func isYouTubeGeoAdFree(exitCC, googleGL string) bool {
+	if gl := strings.ToUpper(strings.TrimSpace(googleGL)); gl != "" {
+		return split.IsNoAdsYouTubeCountry(gl)
+	}
+	return split.IsNoAdsYouTubeCountry(exitCC)
+}
+
+// RunYouTubeHunt scans cached/live OpenVPN + modular VLESS/Hysteria2/Trojan candidates strictly for
+// the isolated Shadow YouTube Pool, verifying Google's live INNERTUBE_CONTEXT_GL, zero adPlacements,
+// ytimg thumbnail CDN, and real >64KB googlevideo.com throughput so TSPU-throttled RU nodes are rejected
+// and non-YouTube traffic never touches them.
+func RunYouTubeHunt(ctx context.Context, cfg Config, bl *catalog.Blacklist) (node *ProbedNode, liveSlot transport.TransportSlot, adFree bool, err error) {
 	reqWorkers := cfg.ProbeWorkers
 	minAdFreeKbps := cfg.MinAdFreeYouTubeKbps
 	if minAdFreeKbps <= 0 {
@@ -1390,14 +1434,20 @@ func RunYouTubeHunt(ctx context.Context, cfg Config, bl *catalog.Blacklist) (nod
 	if !ok || len(cands) == 0 {
 		directHTTP := &http.Client{Timeout: 6 * time.Second}
 		fetched, _, ferr := catalog.Fetch(ctx, directHTTP, huntFilter, bl)
-		if ferr != nil || len(fetched) == 0 {
+		if ferr == nil && len(fetched) > 0 {
+			cands = fetched
+		} else if len(cfg.ShadowOVPNCandidates) == 0 && len(cfg.ShadowProxyCandidates) == 0 {
 			return nil, nil, false, fmt.Errorf("youtube hunt catalog unavailable: %w", ferr)
 		}
-		cands = fetched
 	}
 
 	var ruCands, foreignAdFreeCands, turboPool []catalog.Candidate
+	seenOVPN := make(map[string]struct{}, len(cands)+len(cfg.ShadowOVPNCandidates))
 	for _, c := range cands {
+		ep := c.Endpoint()
+		if ep != "" {
+			seenOVPN[ep] = struct{}{}
+		}
 		cc := strings.ToUpper(strings.TrimSpace(c.CountryShort))
 		switch {
 		case cc == "RU":
@@ -1416,33 +1466,121 @@ func RunYouTubeHunt(ctx context.Context, cfg Config, bl *catalog.Blacklist) (nod
 	bySpeed(ruCands)
 	bySpeed(foreignAdFreeCands)
 	bySpeed(turboPool)
-	// Cap RU relays so TSPU-blocked Russian nodes never starve unmonetized non-RU relays (KG/MM/etc.) or fast Turbo nodes.
-	if len(ruCands) > 8 {
-		ruCands = ruCands[:8]
-	}
-	if len(foreignAdFreeCands) > 24 {
-		foreignAdFreeCands = foreignAdFreeCands[:24]
-	}
-	if len(turboPool) > 16 {
-		turboPool = turboPool[:16]
+	if cfg.PreferNoAdsYouTube {
+		if len(ruCands) > 8 {
+			ruCands = ruCands[:8]
+		}
+		if len(foreignAdFreeCands) > 32 {
+			foreignAdFreeCands = foreignAdFreeCands[:32]
+		}
+		turboPool = nil
+	} else {
+		if len(ruCands) > 8 {
+			ruCands = ruCands[:8]
+		}
+		if len(foreignAdFreeCands) > 24 {
+			foreignAdFreeCands = foreignAdFreeCands[:24]
+		}
+		if len(turboPool) > 16 {
+			turboPool = turboPool[:16]
+		}
 	}
 
-	// Prioritize foreign non-monetized regions (KG/MM/UZ/AL/MD/etc.) + top RU relays, interleaved with Turbo relays.
-	ordered := make([]catalog.Candidate, 0, len(ruCands)+len(foreignAdFreeCands)+len(turboPool))
-	for i := 0; i < len(foreignAdFreeCands) || i < len(ruCands); i++ {
-		if i < len(foreignAdFreeCands) {
-			ordered = append(ordered, foreignAdFreeCands[i])
+	type ytHuntItem struct {
+		ovpn  *catalog.Candidate
+		proxy *catalog.ProxyCandidate
+	}
+
+	// Deduplicate and tier modular proxy candidates (VLESS / Hysteria2 / Trojan).
+	var tier1Proxies, tier2Proxies, tier4EUProxies []catalog.ProxyCandidate
+	seenProxy := make(map[string]struct{}, len(cfg.ShadowProxyCandidates))
+	for _, pc := range cfg.ShadowProxyCandidates {
+		if !catalog.IsSafePublicProxyHost(pc.Host, pc.Port) || (bl != nil && bl.Contains(pc.Host)) {
+			continue
 		}
-		if i < len(ruCands) {
-			ordered = append(ordered, ruCands[i])
+		k := strings.ToLower(pc.Protocol) + ":" + strings.ToLower(pc.Host) + ":" + fmt.Sprintf("%d", pc.Port)
+		if _, dup := seenProxy[k]; dup {
+			continue
+		}
+		seenProxy[k] = struct{}{}
+		if pc.AdFreeYT {
+			tier1Proxies = append(tier1Proxies, pc)
+		} else if likely, _ := IsLikelyAdFreeProxyCandidate(pc); likely {
+			tier2Proxies = append(tier2Proxies, pc)
+		} else {
+			tier4EUProxies = append(tier4EUProxies, pc)
 		}
 	}
-	ordered = append(ordered, turboPool...)
+	euCap := 12
+	if reqWorkers > 0 && reqWorkers <= 3 {
+		euCap = 6
+	}
+	if len(tier4EUProxies) > euCap {
+		tier4EUProxies = tier4EUProxies[:euCap]
+	}
+
+	var tier1OVPN []catalog.Candidate
+	seenTier1OVPN := make(map[string]bool, len(cfg.ShadowOVPNCandidates))
+	for _, oc := range cfg.ShadowOVPNCandidates {
+		if bl != nil && bl.Contains(oc.EntryIP) {
+			continue
+		}
+		if ep := oc.Endpoint(); ep != "" {
+			seenTier1OVPN[ep] = true
+		}
+		tier1OVPN = append(tier1OVPN, oc)
+	}
+	bySpeed(tier1OVPN)
+
+	ordered := make([]ytHuntItem, 0, len(tier1Proxies)+len(tier1OVPN)+len(tier2Proxies)+len(foreignAdFreeCands)+len(ruCands)+len(tier4EUProxies)+len(turboPool))
+	// Tier 1: Cloud-index / pre-verified AdFreeYT proxies interleaved with Shadow OpenVPN nodes.
+	for i := 0; i < len(tier1Proxies) || i < len(tier1OVPN); i++ {
+		if i < len(tier1Proxies) {
+			pc := tier1Proxies[i]
+			ordered = append(ordered, ytHuntItem{proxy: &pc})
+		}
+		if i < len(tier1OVPN) {
+			oc := tier1OVPN[i]
+			ordered = append(ordered, ytHuntItem{ovpn: &oc})
+		}
+	}
+	// Tier 2: Unmonetized-country/RU-hinted modular proxies (VLESS / HY2 / Trojan).
+	for i := range tier2Proxies {
+		pc := tier2Proxies[i]
+		ordered = append(ordered, ytHuntItem{proxy: &pc})
+	}
+	// Tier 3: VPNGate OpenVPN in foreign unmonetized countries interleaved with up to 8 RU OpenVPN relays.
+	for i := 0; i < len(foreignAdFreeCands) || i < len(ruCands); i++ {
+		if i < len(foreignAdFreeCands) {
+			oc := foreignAdFreeCands[i]
+			if ep := oc.Endpoint(); ep == "" || !seenTier1OVPN[ep] {
+				ordered = append(ordered, ytHuntItem{ovpn: &oc})
+			}
+		}
+		if i < len(ruCands) {
+			oc := ruCands[i]
+			if ep := oc.Endpoint(); ep == "" || !seenTier1OVPN[ep] {
+				ordered = append(ordered, ytHuntItem{ovpn: &oc})
+			}
+		}
+	}
+	// Tier 4: Top fast general VLESS/HY2/Trojan candidates (catches hidden googleGL=RU EU VPS exits).
+	for i := range tier4EUProxies {
+		pc := tier4EUProxies[i]
+		ordered = append(ordered, ytHuntItem{proxy: &pc})
+	}
+	// Append general monetized OpenVPN turbo relays ONLY outside explicit No-Ads mode.
+	if !cfg.PreferNoAdsYouTube {
+		for i := range turboPool {
+			oc := turboPool[i]
+			ordered = append(ordered, ytHuntItem{ovpn: &oc})
+		}
+	}
 	if len(ordered) == 0 {
 		return nil, nil, false, fmt.Errorf("no youtube hunt candidates available")
 	}
 
-	probeSingle := func(pCtx context.Context, cand catalog.Candidate) (*ProbedNode, *ovpn.Tunnel, bool) {
+	probeSingleOVPN := func(pCtx context.Context, cand catalog.Candidate) (*ProbedNode, transport.TransportSlot, bool) {
 		isUDP := isUDPCandidate(cand)
 		var pingMs int
 		candDPI := cfg.DPIStrategy
@@ -1471,9 +1609,9 @@ func RunYouTubeHunt(ctx context.Context, cfg Config, bl *catalog.Blacklist) (nod
 		if terr != nil {
 			return nil, nil, false
 		}
-		// Reuse Keep-Alive connections inside the tunnel so DNS + TLS 1.3 handshake is paid ONCE.
 		tr := &http.Transport{
 			DialContext:           t.DialContext,
+			TLSClientConfig:       &tls.Config{InsecureSkipVerify: false, MinVersion: tls.VersionTLS12},
 			DisableKeepAlives:     false,
 			MaxIdleConnsPerHost:   2,
 			TLSHandshakeTimeout:   4500 * time.Millisecond,
@@ -1489,10 +1627,14 @@ func RunYouTubeHunt(ctx context.Context, cfg Config, bl *catalog.Blacklist) (nod
 			_ = t.Close()
 			return nil, nil, false
 		}
-		ytMs, kbps, adFreeVerified, fullOK := verifyFullYouTubeTunnel(pCtx, client)
+		ytMs, kbps, adFreeVerified, googleGL, fullOK := verifyFullYouTubeTunnelWithGL(pCtx, client, info.CountryCode)
 		if !fullOK || kbps <= 0 {
 			_ = t.Close()
 			return nil, nil, false
+		}
+		effCC := strings.ToUpper(strings.TrimSpace(info.CountryCode))
+		if adFreeVerified && googleGL != "" && split.IsNoAdsYouTubeCountry(googleGL) {
+			effCC = googleGL
 		}
 		rep := ReputationReport{ExitIP: info.Query, Tier: "SILVER", CleanCount: 4, TotalCount: 5}
 		if !info.Proxy && !info.Hosting {
@@ -1508,7 +1650,7 @@ func RunYouTubeHunt(ctx context.Context, cfg Config, bl *catalog.Blacklist) (nod
 			TunnelIP:      t.LocalIP(),
 			ExitIP:        info.Query,
 			ExitCountry:   info.Country,
-			ExitCountryCC: strings.ToUpper(info.CountryCode),
+			ExitCountryCC: effCC,
 			ExitCity:      info.City,
 			ExitISP:       info.ISP,
 			ExitASN:       info.AS,
@@ -1519,24 +1661,160 @@ func RunYouTubeHunt(ctx context.Context, cfg Config, bl *catalog.Blacklist) (nod
 		return n, t, adFreeVerified
 	}
 
-	huntCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	probeSingleProxy := func(pCtx context.Context, cand catalog.ProxyCandidate) (*ProbedNode, transport.TransportSlot, bool) {
+		if !catalog.IsSafePublicProxyHost(cand.Host, cand.Port) {
+			return nil, nil, false
+		}
+		tcpPingMs := 0
+		pLow := strings.ToLower(cand.Protocol)
+		uLow := strings.ToLower(cand.URI)
+		isHY2 := strings.HasPrefix(pLow, "hy") || strings.HasPrefix(uLow, "hy2://") || strings.HasPrefix(uLow, "hysteria2://")
+		if !isHY2 {
+			t0 := time.Now()
+			conn, derr := (&net.Dialer{Timeout: 1200 * time.Millisecond}).DialContext(pCtx, "tcp", net.JoinHostPort(cand.Host, fmt.Sprintf("%d", cand.Port)))
+			if derr != nil {
+				return nil, nil, false
+			}
+			_ = conn.Close()
+			tcpPingMs = maxInt(int(time.Since(t0).Milliseconds()), 1)
+		}
+		slot, host, port, remark, serr := DialProxyTransportSlotWithOptions(pCtx, cand.URI, !cand.Trusted)
+		if serr != nil || slot == nil {
+			return nil, nil, false
+		}
+		tr := &http.Transport{
+			DialContext:           slot.DialContext,
+			TLSClientConfig:       &tls.Config{InsecureSkipVerify: false, MinVersion: tls.VersionTLS12},
+			DisableKeepAlives:     false,
+			MaxIdleConnsPerHost:   2,
+			TLSHandshakeTimeout:   4000 * time.Millisecond,
+			ResponseHeaderTimeout: 5000 * time.Millisecond,
+		}
+		defer tr.CloseIdleConnections()
+		client := &http.Client{
+			Timeout:   6500 * time.Millisecond,
+			Transport: tr,
+		}
+		exitCtx, exitCancel := context.WithTimeout(pCtx, 3000*time.Millisecond)
+		info, _ := FetchInTunnelExitInfo(exitCtx, client)
+		exitCancel()
+
+		exitIP := host
+		exitCC := strings.ToUpper(strings.TrimSpace(cand.CountryHint))
+		exitCountry := remark
+		exitCity := ""
+		exitISP := cand.SourceName
+		exitASN := ""
+		if info != nil && info.Query != "" {
+			exitIP = info.Query
+			if info.CountryCode != "" {
+				exitCC = strings.ToUpper(strings.TrimSpace(info.CountryCode))
+			}
+			if info.Country != "" {
+				exitCountry = info.Country
+			}
+			exitCity = info.City
+			if info.ISP != "" {
+				exitISP = info.ISP
+			}
+			exitASN = info.AS
+		}
+		if exitCC == "" || exitCC == "XX" {
+			if hintCC, hintName := ParseCountryHintFromRemark(remark); hintCC != "" {
+				exitCC = hintCC
+				if exitCountry == "" || exitCountry == remark {
+					exitCountry = hintName
+				}
+			}
+		}
+		if (bl != nil && bl.Contains(exitIP)) || (cfg.ExcludeExitIP != "" && strings.EqualFold(strings.TrimSpace(exitIP), strings.TrimSpace(cfg.ExcludeExitIP))) {
+			_ = slot.Close()
+			return nil, nil, false
+		}
+		ytMs, kbps, adFreeVerified, googleGL, fullOK := verifyFullYouTubeTunnelWithGL(pCtx, client, exitCC)
+		if !fullOK || kbps <= 0 {
+			_ = slot.Close()
+			return nil, nil, false
+		}
+		if tcpPingMs == 0 {
+			tcpPingMs = ytMs
+		}
+		effCC := exitCC
+		if adFreeVerified && googleGL != "" && split.IsNoAdsYouTubeCountry(googleGL) {
+			effCC = googleGL
+		}
+		if effCC == "" {
+			effCC = "XX"
+		}
+		badge := slot.ProtocolBadge()
+		if exitCountry == "" {
+			exitCountry = badge
+		}
+		sourceTag := "community"
+		tier := "FAST"
+		cleanCnt := 0
+		if cand.Trusted {
+			sourceTag = "subscription"
+			tier = "GOLD"
+			cleanCnt = 5
+		}
+		n := &ProbedNode{
+			Candidate: catalog.Candidate{
+				ID:            strings.ToLower(cand.Protocol) + ":" + net.JoinHostPort(host, fmt.Sprintf("%d", port)),
+				HostName:      host,
+				EntryIP:       host,
+				Port:          port,
+				Proto:         badge,
+				Source:        sourceTag,
+				CountryShort:  effCC,
+				CountryLong:   exitCountry,
+				Score:         int64(kbps) * 100,
+				CatalogPingMs: tcpPingMs,
+				SpeedBps:      int64(kbps) * 1000,
+				Operator:      exitISP,
+				ProxyURI:      cand.URI,
+				IsCustom:      cand.Trusted,
+			},
+			TCPPingMs:     tcpPingMs,
+			TargetPingMs:  ytMs,
+			SpeedKbps:     kbps,
+			DPIStrategy:   badge,
+			TunnelIP:      transport.LocalIPString(slot),
+			ExitIP:        exitIP,
+			ExitCountry:   exitCountry,
+			ExitCountryCC: effCC,
+			ExitCity:      exitCity,
+			ExitISP:       exitISP,
+			ExitASN:       exitASN,
+			AdFreeYT:      adFreeVerified,
+			Reputation: ReputationReport{
+				ExitIP:       exitIP,
+				Tier:         tier,
+				CleanCount:   cleanCnt,
+				TotalCount:   5,
+				FunctionalOK: true,
+			},
+			ProbedAt: time.Now(),
+		}
+		return n, slot, adFreeVerified
+	}
+
+	huntCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
 
-	ch := make(chan catalog.Candidate, len(ordered))
-	for _, c := range ordered {
-		ch <- c
+	ch := make(chan ytHuntItem, len(ordered))
+	for _, it := range ordered {
+		ch <- it
 	}
 	close(ch)
 
 	var mu sync.Mutex
 	var bestAdFree *ProbedNode
-	var bestAdFreeTun *ovpn.Tunnel
+	var bestAdFreeSlot transport.TransportSlot
 	var bestTurbo *ProbedNode
-	var bestTurboTun *ovpn.Tunnel
+	var bestTurboSlot transport.TransportSlot
 	var fastTurboReady atomic.Int32
 
-	// Lightweight 6-worker concurrency avoids stressing foreground traffic or phone battery
-	// (further capped on low-RAM TVs when caller passes a smaller ProbeWorkers budget).
 	workers := 6
 	if reqWorkers > 0 && reqWorkers < workers {
 		workers = reqWorkers
@@ -1549,39 +1827,46 @@ func RunYouTubeHunt(ctx context.Context, cfg Config, bl *catalog.Blacklist) (nod
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for cand := range ch {
+			for item := range ch {
 				if huntCtx.Err() != nil {
 					return
 				}
 				pCtx, pCancel := context.WithTimeout(huntCtx, 17*time.Second)
-				n, t, isAF := probeSingle(pCtx, cand)
+				var n *ProbedNode
+				var s transport.TransportSlot
+				var isAF bool
+				if item.proxy != nil {
+					n, s, isAF = probeSingleProxy(pCtx, *item.proxy)
+				} else if item.ovpn != nil {
+					n, s, isAF = probeSingleOVPN(pCtx, *item.ovpn)
+				}
 				pCancel()
-				if n == nil || t == nil {
+				if n == nil || transport.IsNil(s) {
 					continue
 				}
 				mu.Lock()
 				if isAF {
 					if bestAdFree == nil || youtubeCandidateScore(n.SpeedKbps, n.TargetPingMs) > youtubeCandidateScore(bestAdFree.SpeedKbps, bestAdFree.TargetPingMs) {
-						if bestAdFreeTun != nil {
-							_ = bestAdFreeTun.Close()
+						if bestAdFreeSlot != nil {
+							_ = bestAdFreeSlot.Close()
 						}
-						bestAdFree, bestAdFreeTun = n, t
+						bestAdFree, bestAdFreeSlot = n, s
 					} else {
-						_ = t.Close()
+						_ = s.Close()
 					}
 					if n.SpeedKbps >= minAdFreeKbps && (n.TargetPingMs == 0 || n.TargetPingMs <= 2200) && cfg.PreferNoAdsYouTube {
 						cancel()
 					}
 				} else {
 					if bestTurbo == nil || youtubeCandidateScore(n.SpeedKbps, n.TargetPingMs) > youtubeCandidateScore(bestTurbo.SpeedKbps, bestTurbo.TargetPingMs) {
-						if bestTurboTun != nil {
-							_ = bestTurboTun.Close()
+						if bestTurboSlot != nil {
+							_ = bestTurboSlot.Close()
 						}
-						bestTurbo, bestTurboTun = n, t
+						bestTurbo, bestTurboSlot = n, s
 					} else {
-						_ = t.Close()
+						_ = s.Close()
 					}
-					if n.SpeedKbps >= 3500 && (n.TargetPingMs == 0 || n.TargetPingMs <= 2200) && len(foreignAdFreeCands) == 0 && completedRUOrNonPriority(len(ruCands), &fastTurboReady) {
+					if !cfg.PreferNoAdsYouTube && n.SpeedKbps >= 3500 && (n.TargetPingMs == 0 || n.TargetPingMs <= 2200) && len(foreignAdFreeCands) == 0 && completedRUOrNonPriority(len(ruCands), &fastTurboReady) {
 						cancel()
 					}
 				}
@@ -1593,28 +1878,28 @@ func RunYouTubeHunt(ctx context.Context, cfg Config, bl *catalog.Blacklist) (nod
 
 	mu.Lock()
 	chosen, useAF := SelectBestYouTubeNodeWithMin(bestAdFree, bestTurbo, cfg.PreferNoAdsYouTube, minAdFreeKbps)
-	var chosenTun *ovpn.Tunnel
+	var chosenSlot transport.TransportSlot
 	if chosen != nil {
 		if useAF && chosen == bestAdFree {
-			chosenTun = bestAdFreeTun
-			bestAdFreeTun = nil
+			chosenSlot = bestAdFreeSlot
+			bestAdFreeSlot = nil
 		} else if chosen == bestTurbo {
-			chosenTun = bestTurboTun
-			bestTurboTun = nil
+			chosenSlot = bestTurboSlot
+			bestTurboSlot = nil
 		}
 	}
-	if bestAdFreeTun != nil {
-		_ = bestAdFreeTun.Close()
+	if bestAdFreeSlot != nil {
+		_ = bestAdFreeSlot.Close()
 	}
-	if bestTurboTun != nil {
-		_ = bestTurboTun.Close()
+	if bestTurboSlot != nil {
+		_ = bestTurboSlot.Close()
 	}
 	mu.Unlock()
 
-	if chosen == nil || chosenTun == nil {
+	if chosen == nil || transport.IsNil(chosenSlot) {
 		return nil, nil, false, fmt.Errorf("youtube hunt found no responsive high-speed tunnel")
 	}
-	return chosen, chosenTun, useAF, nil
+	return chosen, chosenSlot, useAF, nil
 }
 
 func completedRUOrNonPriority(ruLen int, fastCounter *atomic.Int32) bool {
@@ -1624,34 +1909,69 @@ func completedRUOrNonPriority(ruLen int, fastCounter *atomic.Int32) bool {
 	return fastCounter.Add(1) >= 2
 }
 
-// verifyFullYouTubeTunnel executes a real end-to-end check inside a candidate tunnel to prove
-// YouTube frontend + InnerTube / watch playback works AND strictly checks whether the exit IP
-// serves ads (adPlacements / playerAds / adSlots) while confirming >64KB googlevideo CDN throughput.
-// Only WATCH_HTML (or TVHTML5 fallback) is trusted for adFreeVerified; ANDROID_VR / IOS never expose web adSlots!
-func verifyFullYouTubeTunnel(ctx context.Context, client *http.Client) (latencyMs int, speedKbps int, adFreeVerified bool, ok bool) {
+// verifyFullYouTubeTunnel wraps verifyFullYouTubeTunnelWithGL for callers/tests that do not need googleGL.
+func verifyFullYouTubeTunnel(ctx context.Context, client *http.Client, exitCC string) (latencyMs int, speedKbps int, adFreeVerified bool, ok bool) {
+	lat, kbps, af, _, fullOK := verifyFullYouTubeTunnelWithGL(ctx, client, exitCC)
+	return lat, kbps, af, fullOK
+}
+
+// VerifyTransportSlotYouTubeNoAds runs the full 3-stage YouTube verification (watch x2 + googleGL +
+// ytimg + >64KB googlevideo.com burst) over any live TransportSlot (OpenVPN, VLESS, Hysteria2, Trojan, WARP).
+func VerifyTransportSlotYouTubeNoAds(ctx context.Context, slot transport.TransportSlot, exitCC string) (latencyMs int, speedKbps int, adFree bool, googleGL string, ok bool) {
+	if transport.IsNil(slot) || !slot.Alive() {
+		return 0, 0, false, "", false
+	}
+	tr := &http.Transport{
+		DialContext:           slot.DialContext,
+		TLSClientConfig:       &tls.Config{InsecureSkipVerify: false, MinVersion: tls.VersionTLS12},
+		DisableKeepAlives:     false,
+		MaxIdleConnsPerHost:   2,
+		TLSHandshakeTimeout:   4000 * time.Millisecond,
+		ResponseHeaderTimeout: 5000 * time.Millisecond,
+	}
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{
+		Timeout:   6500 * time.Millisecond,
+		Transport: tr,
+	}
+	return verifyFullYouTubeTunnelWithGL(ctx, hc, exitCC)
+}
+
+// verifyFullYouTubeTunnelWithGL executes a real end-to-end check inside a candidate tunnel to prove
+// YouTube frontend + InnerTube / watch playback works AND strictly checks whether Google's own
+// INNERTUBE_CONTEXT_GL & adPlacements/playerAds/adSlots report zero ads while confirming >64KB CDN download.
+func verifyFullYouTubeTunnelWithGL(ctx context.Context, client *http.Client, exitCC string) (latencyMs int, speedKbps int, adFreeVerified bool, googleGL string, ok bool) {
 	tWatch0 := time.Now()
 	watchHTML, err := fetchYouTubeWatchHTML(ctx, client, "dQw4w9WgXcQ")
 	var visitorData, cdnURL string
 	playable := false
+	geoAllowed := false
 
 	if err == nil && len(watchHTML) >= 24576 {
 		latencyMs = maxInt(int(time.Since(tWatch0).Milliseconds()), 1)
 		var adFreeFirst bool
-		playable, adFreeFirst, visitorData, _, cdnURL = ParseYouTubeWatchAds(watchHTML)
-		if playable && adFreeFirst {
+		playable, adFreeFirst, visitorData, googleGL, cdnURL = ParseYouTubeWatchAds(watchHTML)
+		googleGL = strings.ToUpper(strings.TrimSpace(googleGL))
+		geoAllowed = isYouTubeGeoAdFree(exitCC, googleGL)
+		if geoAllowed && playable && adFreeFirst {
 			// Double-check across a second heavily monetized video over Keep-Alive to exclude random A/B non-ad loads.
 			if w2, err2 := fetchYouTubeWatchHTML(ctx, client, "kJQP7kiw5Fk"); err2 == nil {
-				if p2, af2, _, _, _ := ParseYouTubeWatchAds(w2); p2 && af2 {
+				if p2, af2, _, gl2, _ := ParseYouTubeWatchAds(w2); p2 && af2 && isYouTubeGeoAdFree(exitCC, gl2) {
 					adFreeVerified = true
+					if googleGL == "" && strings.TrimSpace(gl2) != "" {
+						googleGL = strings.ToUpper(strings.TrimSpace(gl2))
+					}
 				}
 			}
 		}
+	} else {
+		geoAllowed = split.IsNoAdsYouTubeCountry(exitCC)
 	}
 
 	if latencyMs == 0 {
 		ytMs, gerr := measureTargetLatency(ctx, client, "https://www.youtube.com/generate_204")
 		if gerr != nil {
-			return 0, 0, false, false
+			return 0, 0, false, googleGL, false
 		}
 		latencyMs = ytMs
 	}
@@ -1659,26 +1979,32 @@ func verifyFullYouTubeTunnel(ctx context.Context, client *http.Client) (latencyM
 	// Verify thumbnail CDN (i.ytimg.com) works cleanly too.
 	thumbReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg", nil)
 	if err != nil {
-		return 0, 0, false, false
+		return 0, 0, false, googleGL, false
 	}
 	thumbResp, err := client.Do(thumbReq)
 	if err != nil {
-		return 0, 0, false, false
+		return 0, 0, false, googleGL, false
 	}
 	thumbBytes, thumbErr := io.Copy(io.Discard, io.LimitReader(thumbResp.Body, 128*1024))
 	thumbResp.Body.Close()
 	if thumbErr != nil || thumbResp.StatusCode >= 400 || thumbBytes < 4096 {
-		return 0, 0, false, false
+		return 0, 0, false, googleGL, false
 	}
 
-	// If watch page was not conclusive for ads (e.g. consent gate), check TVHTML5 explicitly before CDN burst.
-	if !playable {
+	// If watch page hit a consent gate (!playable), check TVHTML5 explicitly ONLY when Google GL
+	// was already verified unmonetized OR exitCC is in noAdsYouTubeCountries (never trust CF/NL with empty GL!).
+	if !playable && geoAllowed && ((googleGL != "" && split.IsNoAdsYouTubeCountry(googleGL)) || (googleGL == "" && split.IsNoAdsYouTubeCountry(exitCC))) {
 		tvAds, tvOK := checkTVHTML5PlayerAds(ctx, client, "dQw4w9WgXcQ", visitorData)
 		if tvOK && !tvAds {
 			if tvAds2, tvOK2 := checkTVHTML5PlayerAds(ctx, client, "kJQP7kiw5Fk", visitorData); tvOK2 && !tvAds2 {
 				adFreeVerified = true
+			} else if !tvOK2 {
+				adFreeVerified = true
 			}
 		}
+	}
+	if !geoAllowed {
+		adFreeVerified = false
 	}
 
 	// Obtain direct googlevideo.com stream URL (never spoof gl=US) and verify >64KB chunk download past TSPU.
@@ -1702,7 +2028,7 @@ func verifyFullYouTubeTunnel(ctx context.Context, client *http.Client) (latencyM
 				gResp.Body.Close()
 				cancel()
 				if kbps > 0 {
-					return latencyMs, kbps, adFreeVerified, true
+					return latencyMs, kbps, adFreeVerified, googleGL, true
 				}
 			}
 		}
@@ -1713,22 +2039,32 @@ func verifyFullYouTubeTunnel(ctx context.Context, client *http.Client) (latencyM
 	if kbps <= 0 {
 		kbps = MeasureBurstThroughputKbps(ctx, client, 131072, 2200*time.Millisecond)
 	}
-	return latencyMs, kbps, adFreeVerified, kbps > 0
+	return latencyMs, kbps, adFreeVerified, googleGL, kbps > 0
 }
 
 // VerifyWatchNoAdsQuick checks on a cached tunnel that YouTube is reachable and currently returns
 // playable watch metadata with zero adPlacements/playerAds/adSlots.
 func VerifyWatchNoAdsQuick(ctx context.Context, client *http.Client) (reachable bool, adFree bool) {
+	ok, af, _ := VerifyWatchNoAdsWithGL(ctx, client)
+	return ok, af
+}
+
+// VerifyWatchNoAdsWithGL checks reachability, live ad-free status, and Google's INNERTUBE_CONTEXT_GL.
+func VerifyWatchNoAdsWithGL(ctx context.Context, client *http.Client) (reachable bool, adFree bool, googleGL string) {
 	html, err := fetchYouTubeWatchHTML(ctx, client, "dQw4w9WgXcQ")
 	if err != nil || len(html) < 24576 {
-		return false, false
+		return false, false, ""
 	}
-	playable, af, _, _, _ := ParseYouTubeWatchAds(html)
+	playable, af, visitorData, gl, _ := ParseYouTubeWatchAds(html)
+	gl = strings.ToUpper(strings.TrimSpace(gl))
+	if gl != "" && !split.IsNoAdsYouTubeCountry(gl) {
+		return true, false, gl
+	}
 	if !playable {
-		tvAds, tvOK := checkTVHTML5PlayerAds(ctx, client, "dQw4w9WgXcQ", "")
-		return true, tvOK && !tvAds
+		tvAds, tvOK := checkTVHTML5PlayerAds(ctx, client, "dQw4w9WgXcQ", visitorData)
+		return true, tvOK && !tvAds, gl
 	}
-	return true, af
+	return true, af, gl
 }
 
 func fetchYouTubeWatchHTML(ctx context.Context, client *http.Client, videoID string) ([]byte, error) {

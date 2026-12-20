@@ -55,3 +55,52 @@ func (r *seUDPBatchReader) readBatch(emit func(pkt []byte, src *net.UDPAddr)) er
 	}
 	return nil
 }
+
+type seUDPBatchWriter struct {
+	pc   *ipv4.PacketConn
+	conn *net.UDPConn
+	msgs []ipv4.Message
+}
+
+func newSEUDPBatchWriter(conn *net.UDPConn) *seUDPBatchWriter {
+	const batchN = 16
+	w := &seUDPBatchWriter{
+		pc:   ipv4.NewPacketConn(conn),
+		conn: conn,
+		msgs: make([]ipv4.Message, batchN),
+	}
+	for i := range w.msgs {
+		w.msgs[i].Buffers = make([][]byte, 1)
+	}
+	return w
+}
+
+// writeBatch sends up to 16 encrypted UDP datagrams in a single sendmmsg syscall when supported by Linux/Android.
+func (w *seUDPBatchWriter) writeBatch(pkts [][]byte, dst *net.UDPAddr) int {
+	if w == nil || len(pkts) == 0 || dst == nil {
+		return 0
+	}
+	sentTotal := 0
+	for off := 0; off < len(pkts); off += len(w.msgs) {
+		end := off + len(w.msgs)
+		if end > len(pkts) {
+			end = len(pkts)
+		}
+		cnt := end - off
+		for i := 0; i < cnt; i++ {
+			w.msgs[i].Buffers[0] = pkts[off+i]
+			w.msgs[i].Addr = dst
+		}
+		nSent, err := w.pc.WriteBatch(w.msgs[:cnt], 0)
+		if err != nil {
+			for i := 0; i < cnt; i++ {
+				if _, werr := w.conn.WriteToUDP(pkts[off+i], dst); werr == nil {
+					sentTotal++
+				}
+			}
+			continue
+		}
+		sentTotal += nSent
+	}
+	return sentTotal
+}

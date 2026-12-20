@@ -76,10 +76,15 @@ func TestResiShieldDynamicHashSetAllowlistAndHeuristics(t *testing.T) {
 		t.Fatalf("reloaded binary hash cache did not match expected entries")
 	}
 
-	// 6. Expanded YouTube ad-free territories
-	for _, cc := range []string{"AL", "MD", "MM", "BS", "GE", "AM", "BY", "MN"} {
+	// 6. Tightened YouTube ad-free territories
+	for _, cc := range []string{"AL", "MM", "MN", "KH", "LA", "RU", "CU"} {
 		if !IsNoAdsYouTubeCountry(cc) {
 			t.Fatalf("expected %s in noAdsYouTubeCountries", cc)
+		}
+	}
+	for _, cc := range []string{"BY", "MD", "BS", "ET", "TJ", "TM", "GE", "AM", "UZ", "KG", "MC", "AD", "US", "JP", "KR"} {
+		if IsNoAdsYouTubeCountry(cc) {
+			t.Fatalf("expected monetized/unstable %s excluded from noAdsYouTubeCountries", cc)
 		}
 	}
 	if !strings.Contains(DefaultAdblockFeedURLs[0], "hagezi/dns-blocklists") {

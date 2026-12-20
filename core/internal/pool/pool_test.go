@@ -89,9 +89,9 @@ func TestBeginEndStreamAndRegistrableDomain(t *testing.T) {
 		}
 	}
 	usScore := scoreSlotForHost("GOLD", "tcp", 10000, 200, 0, 0, "US", true)
-	kgScore := scoreSlotForHost("SILVER", "tcp", 4000, 400, 0, 0, "KG", true)
-	if kgScore <= usScore {
-		t.Fatalf("expected clean KG YouTube no-ads slot (%d) to prioritize over US slot (%d) when boost enabled", kgScore, usScore)
+	alScore := scoreSlotForHost("SILVER", "tcp", 4000, 400, 0, 0, "AL", true)
+	if alScore <= usScore {
+		t.Fatalf("expected clean AL YouTube no-ads slot (%d) to prioritize over US slot (%d) when boost enabled", alScore, usScore)
 	}
 	fastUDP := scoreSlotForHost("GOLD", "udp", 18000, 120, 3, 0, "JP", false)
 	slowTCP := scoreSlotForHost("GOLD", "tcp", 500, 100, 0, 0, "KR", false)

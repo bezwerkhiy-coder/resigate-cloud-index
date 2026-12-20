@@ -132,3 +132,70 @@ func TestStaleRefreshSingleflightDedup(t *testing.T) {
 		t.Fatalf("acquire after release must succeed")
 	}
 }
+
+func TestFilterHTTPSRecordWireGranular(t *testing.T) {
+	// Build a Type 65 HTTPS answer with alpn=(h3,h2), port=443, ipv4hint=142.250.74.14, ech=(dummy 8 bytes), ipv6hint=(16 bytes).
+	rdata := []byte{
+		0x00, 0x01, // Priority 1
+		0x00,       // TargetName "."
+		0x00, 0x01, 0x00, 0x06, 0x02, 'h', '3', 0x02, 'h', '2', // key 1 alpn = h3, h2
+		0x00, 0x03, 0x00, 0x02, 0x01, 0xBB, // key 3 port = 443
+		0x00, 0x04, 0x00, 0x04, 142, 250, 74, 14, // key 4 ipv4hint
+		0x00, 0x05, 0x00, 0x08, 1, 2, 3, 4, 5, 6, 7, 8, // key 5 ech
+		0x00, 0x06, 0x00, 0x10, 0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, // key 6 ipv6hint
+	}
+	qName := dnsmessage.MustNewName("youtube.com.")
+	msg := dnsmessage.Message{
+		Header: dnsmessage.Header{ID: 77, Response: true, RecursionDesired: true, RecursionAvailable: true},
+		Questions: []dnsmessage.Question{{
+			Name:  qName,
+			Type:  dnsmessage.Type(65),
+			Class: dnsmessage.ClassINET,
+		}},
+		Answers: []dnsmessage.Resource{{
+			Header: dnsmessage.ResourceHeader{Name: qName, Type: dnsmessage.Type(65), Class: dnsmessage.ClassINET, TTL: 60},
+			Body:   &dnsmessage.UnknownResource{Type: dnsmessage.Type(65), Data: rdata},
+		}},
+	}
+	wire, err := msg.Pack()
+	if err != nil {
+		t.Fatalf("pack Type 65 test query: %v", err)
+	}
+	filtered, ok := FilterHTTPSRecordWire(wire, true, true, true)
+	if !ok || len(filtered) < 12 {
+		t.Fatal("FilterHTTPSRecordWire failed")
+	}
+	var out dnsmessage.Message
+	if err := out.Unpack(filtered); err != nil {
+		t.Fatalf("unpack filtered Type 65: %v", err)
+	}
+	if len(out.Answers) != 1 {
+		t.Fatalf("expected 1 filtered HTTPS RR, got %d", len(out.Answers))
+	}
+	ur, ok := out.Answers[0].Body.(*dnsmessage.UnknownResource)
+	if !ok {
+		t.Fatalf("expected UnknownResource body")
+	}
+	// Parse remaining SvcParams: MUST keep key 1 (h2 only!), key 3, key 4; MUST strip key 5 (ech) & key 6 (ipv6hint)!
+	pos := 3 // 2B priority + 1B root
+	seenKeys := map[uint16][]byte{}
+	for pos+4 <= len(ur.Data) {
+		k := uint16(ur.Data[pos])<<8 | uint16(ur.Data[pos+1])
+		l := int(uint16(ur.Data[pos+2])<<8 | uint16(ur.Data[pos+3]))
+		pos += 4
+		seenKeys[k] = ur.Data[pos : pos+l]
+		pos += l
+	}
+	if _, hasECH := seenKeys[5]; hasECH {
+		t.Fatal("expected ECH (key 5) stripped")
+	}
+	if _, hasV6 := seenKeys[6]; hasV6 {
+		t.Fatal("expected ipv6hint (key 6) stripped")
+	}
+	if string(seenKeys[1]) != "\x02h2" {
+		t.Fatalf("expected alpn stripped to h2 only, got %x", seenKeys[1])
+	}
+	if len(seenKeys[4]) != 4 || seenKeys[4][0] != 142 {
+		t.Fatalf("expected ipv4hint preserved, got %v", seenKeys[4])
+	}
+}

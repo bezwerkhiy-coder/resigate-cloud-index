@@ -109,27 +109,27 @@ func TestLowRAMNormalizationShadowThresholdsAndCompactSummary(t *testing.T) {
 		t.Fatalf("expected AutoRefreshMinutes=0 preserved under LowRAMMode, got %d", got)
 	}
 
-	if minHealthyShadowKbps("tv") != 4500 {
-		t.Fatalf("expected TV shadow threshold 4500 (when explicit No-Ads mode is selected), got %d", minHealthyShadowKbps("tv"))
+	if minHealthyShadowKbps("tv") != 2500 {
+		t.Fatalf("expected TV shadow threshold 2500 (when explicit No-Ads mode is selected), got %d", minHealthyShadowKbps("tv"))
 	}
-	if !shouldAcceptCachedShadowKbps("tv", 4600, 25000) {
-		t.Fatal("expected TV 4600 kbps ad-free cached shadow accepted even when 25 Mbps WARP is in pool")
+	if !shouldAcceptCachedShadowKbps("tv", 2600, 25000) {
+		t.Fatal("expected TV 2600 kbps ad-free cached shadow accepted even when 25 Mbps WARP is in pool")
 	}
-	if minHealthyShadowKbps("wifi") != 2200 || minHealthyShadowKbps("cellular") != 2200 {
-		t.Fatalf("expected mobile/wifi shadow threshold 2200")
+	if minHealthyShadowKbps("wifi") != 1500 || minHealthyShadowKbps("cellular") != 1500 {
+		t.Fatalf("expected mobile/wifi shadow threshold 1500")
 	}
-	// Adaptive cache acceptance: TV 4200 vs 2957 passes; 2868 vs 7777 fails; phone 774 fails.
+	// Adaptive cache acceptance: TV 4200 vs 2957 passes; 1100 vs 7777 fails; phone 774 fails.
 	if !shouldAcceptCachedShadowKbps("tv", 4200, 2957) {
 		t.Fatal("expected TV 4200 kbps cached shadow accepted when faster than main slot (2957 kbps)")
 	}
-	if shouldAcceptCachedShadowKbps("tv", 2868, 7777) {
-		t.Fatal("expected TV 2868 kbps cached shadow rejected when main slot is 7777 kbps")
+	if shouldAcceptCachedShadowKbps("tv", 1100, 7777) {
+		t.Fatal("expected TV 1100 kbps cached shadow rejected when main slot is 7777 kbps")
 	}
 	if !shouldAcceptCachedShadowKbps("tv", 10500, 12000) {
-		t.Fatal("expected TV 10500 kbps cached shadow accepted (>= 10000 kbps target)")
+		t.Fatal("expected TV 10500 kbps cached shadow accepted (>= 2500 kbps target)")
 	}
 	if shouldAcceptCachedShadowKbps("wifi", 774, 500) {
-		t.Fatal("expected phone 774 kbps cached shadow rejected below hard floor 1400 kbps")
+		t.Fatal("expected phone 774 kbps cached shadow rejected below hard floor 800 kbps")
 	}
 
 	e := New()

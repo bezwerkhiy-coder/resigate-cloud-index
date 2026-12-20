@@ -211,6 +211,11 @@ type L3NatEntry struct {
 	SlotIdx       int
 	TunnelID      uint64
 	TrafficClass  int // split.TrafficClass stored as int to avoid circular/heavy deps
+	Host          string
+	TxBytes       uint64
+	RxBytes       uint64
+	CreatedAt     time.Time
+	midPromoted   bool
 	lastActive    time.Time
 	lastTxAt      time.Time
 	lastRxAt      time.Time
@@ -257,6 +262,11 @@ func (t *L3NatTable) LookupOutbound(key l3OutKey, isFinOrRst bool) (L3NatEntry, 
 
 // LookupOutboundPkt updates flow activity and silent-blackhole TX counters for an outbound TCP packet.
 func (t *L3NatTable) LookupOutboundPkt(key l3OutKey, isFinOrRst, isSynOnly, hasPayload bool, clientAck uint32) (L3NatEntry, bool) {
+	return t.LookupOutboundPktBytes(key, isFinOrRst, isSynOnly, hasPayload, 0, clientAck)
+}
+
+// LookupOutboundPktBytes updates flow activity, TX byte volume, and silent-blackhole counters.
+func (t *L3NatTable) LookupOutboundPktBytes(key l3OutKey, isFinOrRst, isSynOnly, hasPayload bool, payloadBytes int, clientAck uint32) (L3NatEntry, bool) {
 	t.mu.Lock()
 	e, ok := t.outbound[key]
 	if !ok {
@@ -268,6 +278,9 @@ func (t *L3NatTable) LookupOutboundPkt(key l3OutKey, isFinOrRst, isSynOnly, hasP
 	e.lastTxAt = now
 	if clientAck != 0 {
 		e.lastClientAck = clientAck
+	}
+	if payloadBytes > 0 {
+		e.TxBytes += uint64(payloadBytes)
 	}
 	if hasPayload || isSynOnly {
 		e.txPktsSinceRx++
@@ -290,6 +303,11 @@ func (t *L3NatTable) InsertWithClass(origSrc [4]byte, origSport uint16, origDst 
 
 // InsertWithClassSeq inserts a new NAT mapping while recording the initial client SYN sequence number.
 func (t *L3NatTable) InsertWithClassSeq(origSrc [4]byte, origSport uint16, origDst [4]byte, origDport uint16, realDst [4]byte, tunLocal [4]byte, maxMSS uint16, slotIdx int, tunnelID uint64, trafficClass int, clientSeq uint32) (L3NatEntry, bool) {
+	return t.InsertWithHostClassSeq(origSrc, origSport, origDst, origDport, realDst, tunLocal, maxMSS, slotIdx, tunnelID, "", trafficClass, clientSeq)
+}
+
+// InsertWithHostClassSeq inserts a new NAT mapping while recording hostname, traffic class, and initial SYN seq.
+func (t *L3NatTable) InsertWithHostClassSeq(origSrc [4]byte, origSport uint16, origDst [4]byte, origDport uint16, realDst [4]byte, tunLocal [4]byte, maxMSS uint16, slotIdx int, tunnelID uint64, host string, trafficClass int, clientSeq uint32) (L3NatEntry, bool) {
 	var evicted []L3NatEntry
 	var cb func(L3NatEntry)
 
@@ -351,6 +369,8 @@ func (t *L3NatTable) InsertWithClassSeq(origSrc [4]byte, origSport uint16, origD
 		SlotIdx:       slotIdx,
 		TunnelID:      tunnelID,
 		TrafficClass:  trafficClass,
+		Host:          host,
+		CreatedAt:     now,
 		lastActive:    now,
 		lastTxAt:      now,
 		lastRxAt:      now,
@@ -405,7 +425,11 @@ func (t *L3NatTable) TryRewriteInboundTCP(tunnelID uint64, pkt []byte) bool {
 	totalLen := int(binary.BigEndian.Uint16(pkt[2:4]))
 	if doff >= 20 && totalLen >= ihl+doff {
 		srvSeq := binary.BigEndian.Uint32(pkt[ihl+4 : ihl+8])
-		advance := uint32(totalLen - (ihl + doff))
+		payloadLen := totalLen - (ihl + doff)
+		if payloadLen > 0 {
+			e.RxBytes += uint64(payloadLen)
+		}
+		advance := uint32(payloadLen)
 		if pkt[ihl+13]&0x03 != 0 { // SYN or FIN consumes 1 sequence byte
 			advance++
 		}
@@ -500,6 +524,42 @@ func (t *L3NatTable) FlushSlotFlows(slotIdx int) []L3NatEntry {
 	return removed
 }
 
+// FlushHostFlowsExceptSlot removes active NAT flows matching match() that are NOT routed
+// through exceptSlotIdx (e.g. cut over existing YouTube sockets immediately to Shadow #99).
+func (t *L3NatTable) FlushHostFlowsExceptSlot(exceptSlotIdx int, match func(host string) bool) []L3NatEntry {
+	if match == nil {
+		return nil
+	}
+	var removed []L3NatEntry
+	t.mu.Lock()
+	cb := t.onRemove
+	for k, e := range t.outbound {
+		if e.SlotIdx != exceptSlotIdx && match(e.Host) {
+			removed = append(removed, *e)
+			delete(t.inbound, l3InKey{e.TunnelID, e.NatPort, e.RealDstIP, e.OrigDstPort})
+			delete(t.outbound, k)
+		}
+	}
+	t.mu.Unlock()
+	notifyRemovedNAT(cb, removed)
+	return removed
+}
+
+// FlushAllFlows removes and returns every active NAT flow so callers can send TCP RSTs after deep sleep.
+func (t *L3NatTable) FlushAllFlows() []L3NatEntry {
+	t.mu.Lock()
+	cb := t.onRemove
+	removed := make([]L3NatEntry, 0, len(t.outbound))
+	for _, e := range t.outbound {
+		removed = append(removed, *e)
+	}
+	clear(t.outbound)
+	clear(t.inbound)
+	t.mu.Unlock()
+	notifyRemovedNAT(cb, removed)
+	return removed
+}
+
 func (t *L3NatTable) Clear() {
 	var removed []L3NatEntry
 	t.mu.Lock()
@@ -529,6 +589,42 @@ func (t *L3NatTable) pruneLocked(now time.Time, dst []L3NatEntry) []L3NatEntry {
 		}
 	}
 	return dst
+}
+
+// SnapshotPromotableFlows returns copies of active flows eligible for mid-stream classification.
+func (t *L3NatTable) SnapshotPromotableFlows(now time.Time, minAge time.Duration, minRxBytes uint64) []L3NatEntry {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.outbound) == 0 {
+		return nil
+	}
+	var out []L3NatEntry
+	for _, e := range t.outbound {
+		if e.closing || e.synOnly || e.midPromoted || e.Host == "" || e.CreatedAt.IsZero() {
+			continue
+		}
+		if e.RxBytes < minRxBytes || now.Sub(e.CreatedAt) < minAge {
+			continue
+		}
+		out = append(out, *e)
+	}
+	return out
+}
+
+// ApplyMidStreamPromotion atomically updates TrafficClass on a live flow if unchanged/unpromoted.
+func (t *L3NatTable) ApplyMidStreamPromotion(origSrc [4]byte, origSport uint16, origDst [4]byte, origDport uint16, tunnelID uint64, newClass int) (oldClass, slotIdx int, changed bool) {
+	key := l3OutKey{srcIP: origSrc, srcPort: origSport, dstIP: origDst, dstPort: origDport}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e, ok := t.outbound[key]
+	if !ok || e.closing || e.midPromoted || e.TunnelID != tunnelID || e.TrafficClass == newClass {
+		return 0, -1, false
+	}
+	oldClass = e.TrafficClass
+	slotIdx = e.SlotIdx
+	e.TrafficClass = newClass
+	e.midPromoted = true
+	return oldClass, slotIdx, true
 }
 
 func notifyRemovedNAT(cb func(L3NatEntry), entries []L3NatEntry) {

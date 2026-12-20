@@ -468,10 +468,15 @@ func (c *seUDPAccelCodec) Open(pkt []byte) ([]byte, bool, uint64, uint64, bool) 
 // If UDP packets stop arriving for the keepalive timeout, IsReady() atomically flips false
 // and softEtherTransport seamlessly keeps forwarding over its TLS se×4 TCP sockets.
 type seUDPAccel struct {
-	conn       *net.UDPConn
-	codec      *seUDPAccelCodec
-	fastDetect bool
-	startedAt  time.Time
+	conn        *net.UDPConn
+	batchWriter *seUDPBatchWriter
+	codec       *seUDPAccelCodec
+	fastDetect  bool
+	startedAt   time.Time
+
+	txPaceMu   sync.Mutex
+	paceTokens float64
+	paceLast   time.Time
 
 	peerMu      sync.RWMutex
 	peerAddr    *net.UDPAddr
@@ -572,14 +577,17 @@ func startSEUDPAccelFromWelcome(keys *seUDPAccelKeys, welcome map[string]packEle
 
 	// Transfer ownership of keys.conn to u.
 	u := &seUDPAccel{
-		conn:       keys.conn,
-		codec:      codec,
-		fastDetect: fastDetect,
-		startedAt:  time.Now(),
-		peerAddr:   primaryAddr,
-		altAddrs:   alts,
-		doneCh:     make(chan struct{}),
-		kaWakeCh:   make(chan struct{}, 1),
+		conn:        keys.conn,
+		batchWriter: newSEUDPBatchWriter(keys.conn),
+		codec:       codec,
+		fastDetect:  fastDetect,
+		startedAt:   time.Now(),
+		paceTokens:  16384,
+		paceLast:    time.Now(),
+		peerAddr:    primaryAddr,
+		altAddrs:    alts,
+		doneCh:      make(chan struct{}),
+		kaWakeCh:    make(chan struct{}, 1),
 	}
 	u.localMaxPkt.Store(int32(SoftEtherUDPMaxPacketSize()))
 	keys.conn = nil
@@ -779,10 +787,40 @@ func (u *seUDPAccel) nextKeepaliveInterval(nowMs uint64) time.Duration {
 	return 3500 * time.Millisecond
 }
 
+func (u *seUDPAccel) paceCellularTX(pktBytes int) {
+	if !flagSEUDPCellular.Load() || pktBytes <= 0 {
+		return
+	}
+	const maxBurst = 16384.0
+	const refillPerNs = 8.0 / 1000.0 // ~8 KB/ms (~64 Mbps ceiling): shapes micro-bursts for LTE modem queue without bottlenecking link
+	u.txPaceMu.Lock()
+	now := time.Now()
+	if !u.paceLast.IsZero() {
+		u.paceTokens += float64(now.Sub(u.paceLast).Nanoseconds()) * refillPerNs
+		if u.paceTokens > maxBurst {
+			u.paceTokens = maxBurst
+		}
+	}
+	u.paceLast = now
+	u.paceTokens -= float64(pktBytes)
+	deficit := -u.paceTokens
+	u.txPaceMu.Unlock()
+	if deficit > 0 {
+		waitDur := time.Duration(deficit / refillPerNs)
+		if waitDur > 2*time.Millisecond {
+			waitDur = 2 * time.Millisecond
+		}
+		if waitDur >= 150*time.Microsecond {
+			time.Sleep(waitDur)
+		}
+	}
+}
+
 func (u *seUDPAccel) SendEth(eth []byte) bool {
 	if !u.IsReady() || len(eth) == 0 || len(eth) > u.maxFrameSize() {
 		return false
 	}
+	u.paceCellularTX(len(eth) + 48)
 	nowMs := u.tickMs()
 	minPad, maxPad := u.nextPadBounds()
 	sc := seUDPBufPool.Get().(*seUDPScratch)
@@ -809,6 +847,57 @@ func (u *seUDPAccel) SendEth(eth []byte) bool {
 	u.lastTxTickMs.Store(nowMs)
 	seUDPStatsTxPkts.Add(1)
 	return true
+}
+
+// SendEthBatch encrypts and transmits a burst of Ethernet frames in a single batched sendmmsg syscall.
+func (u *seUDPAccel) SendEthBatch(frames [][]byte) int {
+	if !u.IsReady() || len(frames) == 0 {
+		return 0
+	}
+	u.peerMu.RLock()
+	dst := u.peerAddr
+	u.peerMu.RUnlock()
+	if dst == nil {
+		return 0
+	}
+	nowMs := u.tickMs()
+	peerTick := u.lastPeerTick.Load()
+	maxPkt := u.effectiveMaxPacketSize()
+	maxFrame := u.maxFrameSize()
+	scList := make([]*seUDPScratch, 0, len(frames))
+	pkts := make([][]byte, 0, len(frames))
+	for _, eth := range frames {
+		if len(eth) == 0 || len(eth) > maxFrame {
+			continue
+		}
+		minPad, maxPad := u.nextPadBounds()
+		sc := seUDPBufPool.Get().(*seUDPScratch)
+		pkt, err := u.codec.sealWithPadBoundsInto(sc, eth, 0, nowMs, peerTick, maxPkt, minPad, maxPad)
+		if err != nil {
+			seUDPBufPool.Put(sc)
+			continue
+		}
+		scList = append(scList, sc)
+		pkts = append(pkts, pkt)
+	}
+	var sent int
+	if u.batchWriter != nil {
+		sent = u.batchWriter.writeBatch(pkts, dst)
+	} else {
+		for _, pkt := range pkts {
+			if _, werr := u.conn.WriteToUDP(pkt, dst); werr == nil {
+				sent++
+			}
+		}
+	}
+	for _, sc := range scList {
+		seUDPBufPool.Put(sc)
+	}
+	if sent > 0 {
+		u.lastTxTickMs.Store(nowMs)
+		seUDPStatsTxPkts.Add(uint64(sent))
+	}
+	return sent
 }
 
 func (u *seUDPAccel) sendKeepalive() {

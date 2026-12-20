@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"net"
 	"reflect"
 	"strings"
@@ -230,14 +231,25 @@ func TestLimitShadowSlotOrder(t *testing.T) {
 		}
 	}
 
-	// Authoritative YouTube control/API domain allows at most 1 backup slot (re-resolved via SNI), never 4.
+	// Authoritative YouTube control/API domains stay strictly shadow-only when backup slot is NOT ad-free,
+	// preventing Cronet H2 ad leakage; allow 1 backup ONLY when backup slot is confirmed ad-free.
 	gotAuth := limitShadowSlotOrder(base, "youtubei.googleapis.com", "142.251.156.4:443", true)
-	if !reflect.DeepEqual(gotAuth, []int{pool.ShadowSlotIndex, 0}) {
-		t.Fatalf("authoritative YT API host expected [99 0], got %v", gotAuth)
+	if !reflect.DeepEqual(gotAuth, []int{pool.ShadowSlotIndex}) {
+		t.Fatalf("authoritative YT API host with monetized backup expected [99], got %v", gotAuth)
 	}
 	gotDomainTarget := limitShadowSlotOrder(base, "www.youtube.com", "www.youtube.com:443", true)
-	if !reflect.DeepEqual(gotDomainTarget, []int{pool.ShadowSlotIndex, 0}) {
-		t.Fatalf("domain target YT host expected [99 0], got %v", gotDomainTarget)
+	if !reflect.DeepEqual(gotDomainTarget, []int{pool.ShadowSlotIndex}) {
+		t.Fatalf("domain target YT host with monetized backup expected [99], got %v", gotDomainTarget)
+	}
+	gotAuthAdFree := limitShadowSlotOrderWithCheck(base, "youtubei.googleapis.com", "142.251.156.4:443", true, true)
+	if !reflect.DeepEqual(gotAuthAdFree, []int{pool.ShadowSlotIndex, 0}) {
+		t.Fatalf("authoritative YT API host with ad-free backup expected [99 0], got %v", gotAuthAdFree)
+	}
+	if !isAuthoritativeNegativeDNSErr(errors.New(`dial tcp 0.0.0.0:443: connect tcp 0.0.0.0:443: connection was refused`)) {
+		t.Fatalf("expected 0.0.0.0 sinkhole error classified as authoritative negative DNS")
+	}
+	if !isAuthoritativeNegativeDNSErr(errors.New(`connect tcp [::]:443: connection was refused`)) {
+		t.Fatalf("expected [::] sinkhole error classified as authoritative negative DNS")
 	}
 
 	// Non-shadow primary order stays untouched.

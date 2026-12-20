@@ -16,7 +16,9 @@ import (
 	"resigate/core/internal/split"
 )
 
-var cloudflarePrefixes = []netip.Prefix{
+var (
+	dpiDirectUniversal atomic.Bool
+	cloudflarePrefixes = []netip.Prefix{
 	netip.MustParsePrefix("103.21.244.0/22"),
 	netip.MustParsePrefix("103.22.200.0/22"),
 	netip.MustParsePrefix("103.31.4.0/22"),
@@ -32,7 +34,8 @@ var cloudflarePrefixes = []netip.Prefix{
 	netip.MustParsePrefix("190.93.240.0/20"),
 	netip.MustParsePrefix("197.234.240.0/22"),
 	netip.MustParsePrefix("198.41.128.0/17"),
-}
+	}
+)
 
 // IsCloudflareIP reports whether ip falls inside Cloudflare's anycast IPv4 ranges
 // (which suffer TSPU stateful ~16 KiB throttling on direct MSG_OOB connections and MUST stay on VPN).
@@ -48,7 +51,17 @@ func IsCloudflareIP(ip netip.Addr) bool {
 	return false
 }
 
-// IsDPIDirectEligibleHost returns true only for empirically vetted non-Cloudflare HTTPS hosts.
+// SetDPIDirectUniversalEnabled enables opt-in Wilson-bandit DPI-Direct across general non-Cloudflare HTTPS hosts.
+func SetDPIDirectUniversalEnabled(enabled bool) {
+	dpiDirectUniversal.Store(enabled)
+}
+
+// IsDPIDirectUniversalEnabled reports whether opt-in universal DPI-Direct is active.
+func IsDPIDirectUniversalEnabled() bool {
+	return dpiDirectUniversal.Load()
+}
+
+// IsDPIDirectEligibleHost returns true for vetted non-Cloudflare HTTPS hosts (or any safe non-blocked host when universal DPI-Direct is enabled).
 // Keeps YouTube playback/GGC (`youtube.com`, `youtubei.googleapis.com`, `googlevideo.com`),
 // Cloudflare-backed sites (`discord.com`, `x.com`, `rutracker.org`), Telegram, and strict AI/bank hosts on VPN.
 func IsDPIDirectEligibleHost(host string) bool {
@@ -83,7 +96,7 @@ func IsDPIDirectEligibleHost(host string) bool {
 			return true
 		}
 	}
-	return false
+	return dpiDirectUniversal.Load()
 }
 
 // ComputeOOBSNIOffset finds the byte offset inside a TLS ClientHello right after the first byte

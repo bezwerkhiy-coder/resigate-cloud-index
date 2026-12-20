@@ -126,6 +126,35 @@ func IsDynamicDoHBlocked(host string) bool {
 	return st.contains(st.dohHashes, host)
 }
 
+var knownDoHResolverIPs = map[string]struct{}{
+	"1.1.1.1":         {}, // Cloudflare DoH
+	"1.0.0.1":         {},
+	"1.1.1.2":         {},
+	"1.0.0.2":         {},
+	"8.8.8.8":         {}, // Google DoH
+	"8.8.4.4":         {},
+	"9.9.9.9":         {}, // Quad9 DoH
+	"149.112.112.112": {},
+	"94.140.14.14":    {}, // AdGuard DoH
+	"94.140.15.15":    {},
+	"94.140.14.140":   {},
+	"94.140.14.141":   {},
+	"45.90.28.0":      {}, // NextDNS DoH
+	"45.90.30.0":      {},
+	"208.67.222.222":  {}, // OpenDNS DoH
+	"208.67.220.220":  {},
+	"185.228.168.168": {}, // CleanBrowsing DoH
+	"185.228.169.168": {},
+	"76.76.2.0":       {}, // ControlD DoH
+	"76.76.10.0":      {},
+}
+
+// IsKnownDoHResolverIP reports whether dstIP belongs to a hardcoded public DoH/DoT IPv4 bypass endpoint.
+func IsKnownDoHResolverIP(ip string) bool {
+	_, ok := knownDoHResolverIPs[strings.TrimSpace(ip)]
+	return ok
+}
+
 // DynamicAdblockRuleCount returns the total number of active ad/tracker/DoH rules (built-in + dynamic).
 func DynamicAdblockRuleCount() int {
 	base := len(adTrackerSuffixes) + len(dohBypassHosts) + len(heuristicAdPrefixes)

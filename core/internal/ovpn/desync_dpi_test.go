@@ -220,6 +220,38 @@ func TestCircularOrchestratorRotation(t *testing.T) {
 	}
 }
 
+func TestWilsonBanditRankingAndNetworkProfiles(t *testing.T) {
+	if WilsonLowerBound(0, 0) != 0 || WilsonLowerBound(0, 10) != 0 {
+		t.Fatal("expected 0 Wilson lower bound with 0 wins")
+	}
+	// 10/10 beats 1/1 despite equal empirical 100% win rate!
+	w10 := WilsonLowerBound(10, 10)
+	w1 := WilsonLowerBound(1, 1)
+	if !(w10 > w1 && w10 > 0.70 && w1 > 0.15) {
+		t.Fatalf("unexpected Wilson scores: w10=%v w1=%v", w10, w1)
+	}
+
+	o := NewCircularOrchestrator([]string{DesyncStratTCPSplitMidSLD, DesyncStratOOBMidSLD, DesyncStratTLSRecMidSLD})
+	o.SetNetworkProfile("cellular:25099")
+	o.RecordSuccess("host-a", DesyncStratTCPSplitMidSLD)
+	for i := 0; i < 6; i++ {
+		o.RecordSuccess("host-b", DesyncStratOOBMidSLD)
+	}
+	if w := o.NetworkWinner(); w != DesyncStratOOBMidSLD {
+		t.Fatalf("expected OOBMidSLD promoted by Wilson score, got %s", w)
+	}
+	// Switching to a fresh Wi-Fi profile keeps cellular winner isolated and recoverable.
+	o.SetNetworkProfile("wifi:Home5G")
+	if w := o.RawNetworkWinner(); w != "" {
+		t.Fatalf("expected empty raw winner on fresh profile, got %s", w)
+	}
+	o.RecordSuccess("host-c", DesyncStratTLSRecMidSLD)
+	o.SetNetworkProfile("cellular:25099")
+	if w := o.NetworkWinner(); w != DesyncStratOOBMidSLD {
+		t.Fatalf("expected cellular winner restored after profile switch, got %s", w)
+	}
+}
+
 func TestDesyncUDPBlobsSoftEtherSafety(t *testing.T) {
 	stun := BuildFakeSTUNBinding()
 	if len(stun) < 48 || len(stun) > 200 {

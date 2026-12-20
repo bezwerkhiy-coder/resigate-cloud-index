@@ -232,7 +232,7 @@ func TestVlessRealityClientHelloAEADAndCertVerification(t *testing.T) {
 				}
 				ts := int64(binary.BigEndian.Uint32(plain[4:8]))
 				now := time.Now().Unix()
-				if plain[0] != 1 || plain[1] != 8 || !bytes.Equal(plain[8:12], shortID) || (now-ts > 60 || ts-now > 60) {
+				if plain[0] != 25 || plain[1] != 3 || plain[2] != 6 || !bytes.Equal(plain[8:12], shortID) || (now-ts > 60 || ts-now > 60) {
 					resCh <- checkRes{errMsg: "invalid SessionId plaintext fields"}
 					return
 				}

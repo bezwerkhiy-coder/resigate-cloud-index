@@ -132,7 +132,7 @@ func TestAdBlockAndStreamingClassification(t *testing.T) {
 	if !IsYouTubeHost("rr1---sn-gvnuxaxjvh.googlevideo.com") || !IsYouTubeHost("youtubei.googleapis.com") {
 		t.Fatalf("expected YouTube host classification")
 	}
-	if !IsNoAdsYouTubeCountry("AL") || !IsNoAdsYouTubeCountry("md") || !IsNoAdsYouTubeCountry("RU") || IsNoAdsYouTubeCountry("US") {
+	if !IsNoAdsYouTubeCountry("AL") || !IsNoAdsYouTubeCountry("mm") || !IsNoAdsYouTubeCountry("RU") || IsNoAdsYouTubeCountry("US") || IsNoAdsYouTubeCountry("MD") || IsNoAdsYouTubeCountry("BY") {
 		t.Fatalf("unexpected YouTube no-ads country classification")
 	}
 	if !IsTelegramIP("149.154.167.50") || !IsTelegramIP("91.108.56.100:443") || IsTelegramIP("8.8.8.8") {

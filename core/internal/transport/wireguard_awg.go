@@ -70,6 +70,7 @@ type WireGuardConfig struct {
 	HasReserved   bool
 	Reserved      [3]byte
 	Trusted       bool
+	SkipObfs      bool // disable QUIC CPS/junk priming when tunneling inside an already-encrypted carrier slot
 
 	// AmneziaWG 1.0 / 1.5 / 2.0 obfuscation & CPS parameters.
 	Jc    int
@@ -669,8 +670,18 @@ type wgHandshakeState struct {
 	lastMac1    [16]byte
 }
 
-// ConnectWireGuardSlot opens a connected WireGuard / AmneziaWG / WARP-AWG slot using L3Stack.
+// ConnectWireGuardSlot opens a connected WireGuard / AmneziaWG / WARP-AWG slot directly over WAN UDP.
 func ConnectWireGuardSlot(ctx context.Context, cfg *WireGuardConfig) (*WireGuardSlot, error) {
+	return ConnectWireGuardSlotWithDialer(ctx, cfg, nil)
+}
+
+// ConnectWireGuardSlotWithDialer opens a WireGuard / AmneziaWG / WARP-AWG slot using either direct WAN UDP
+// (dialFn==nil) or a caller-provided UDP dialer (e.g. inside an active non-WARP pool slot for Tier 4 WARP).
+func ConnectWireGuardSlotWithDialer(
+	ctx context.Context,
+	cfg *WireGuardConfig,
+	dialFn func(context.Context, string, string) (net.Conn, error),
+) (*WireGuardSlot, error) {
 	if cfg == nil {
 		return nil, errors.New("nil wireguard config")
 	}
@@ -678,8 +689,13 @@ func ConnectWireGuardSlot(ctx context.Context, cfg *WireGuardConfig) (*WireGuard
 	if err != nil {
 		return nil, fmt.Errorf("wireguard l3stack: %w", err)
 	}
-	d := net.Dialer{Timeout: 4 * time.Second}
-	udpConn, err := d.DialContext(ctx, "udp", cfg.Endpoint)
+	var udpConn net.Conn
+	if dialFn != nil {
+		udpConn, err = dialFn(ctx, "udp", cfg.Endpoint)
+	} else {
+		d := net.Dialer{Timeout: 4 * time.Second}
+		udpConn, err = d.DialContext(ctx, "udp", cfg.Endpoint)
+	}
 	if err != nil {
 		l3.Close()
 		return nil, fmt.Errorf("wireguard udp dial %s: %w", cfg.Endpoint, err)
@@ -817,7 +833,7 @@ func (w *WireGuardSlot) Close() error {
 }
 
 func (w *WireGuardSlot) sendInitiationObfs() {
-	if w.cfg == nil {
+	if w.cfg == nil || w.cfg.SkipObfs {
 		return
 	}
 	specs := []string{w.cfg.I1, w.cfg.I2, w.cfg.I3, w.cfg.I4, w.cfg.I5}

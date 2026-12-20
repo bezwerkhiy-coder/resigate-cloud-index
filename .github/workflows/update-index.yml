@@ -1,6 +1,12 @@
 name: Update ResiGate Signed Cloud Index
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'core/**'
+      - '.github/workflows/update-index.yml'
   schedule:
     - cron: '*/30 * * * *'
   workflow_dispatch:
@@ -19,13 +25,13 @@ jobs:
           go-version: '1.24.3'
           cache-dependency-path: core/go.sum
 
-      - name: Generate gzipped Ed25519-signed node index (VPNGate + VLESS/HY2)
+      - name: Generate gzipped Ed25519-signed node index (VPNGate + VLESS/HY2/Trojan + WARP)
         working-directory: core
         env:
           RESIGATE_INDEX_PRIVKEY: ${{ secrets.RESIGATE_INDEX_PRIVKEY }}
         run: |
           mkdir -p ../dist
-          go run ./cmd/indexgen -probe -include-community -max-nodes 100 -max-community 40 -ttl 6h -out ../dist/index_v1.json.gz
+          go run ./cmd/indexgen -probe -include-community -probe-yt-adfree -max-yt-adfree 12 -max-nodes 220 -max-community 120 -max-probes 1400 -concurrency 32 -ttl 24h -out ../dist/index_v1.json.gz
 
       - name: Upload index artifact
         uses: actions/upload-artifact@v4

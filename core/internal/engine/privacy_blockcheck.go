@@ -3,9 +3,13 @@ package engine
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -343,12 +347,15 @@ type BlockCheckStrategyResult struct {
 	Transport string `json:"transport"` // "tcp" | "udp"
 	Ok        bool   `json:"ok"`
 	LatencyMs int    `json:"latencyMs"`
+	BytesRead int    `json:"bytesRead,omitempty"`
 	Detail    string `json:"detail"`
 }
 
 // BlockCheckReport summarizes the automated DPI strategy calibration on the current network.
 type BlockCheckReport struct {
 	Success         bool                       `json:"success"`
+	FromCache       bool                       `json:"fromCache,omitempty"`
+	NetworkKey      string                     `json:"networkKey,omitempty"`
 	Error           string                     `json:"error,omitempty"`
 	Target          string                     `json:"target"`
 	BestTCPStrategy string                     `json:"bestTcpStrategy"`
@@ -357,18 +364,221 @@ type BlockCheckReport struct {
 	TestedAtUnix    int64                      `json:"testedAtUnix"`
 }
 
-// RunBlockCheck runs a fast (~3–5s) ResiDPI strategy matrix directly over the host network against
-// a reachable TLS endpoint to determine which userspace desync method works fastest and cleanest
-// on the current ISP (Wi-Fi vs Mobile LTE), and locks it as the circular winner.
-func (e *Engine) RunBlockCheck(ctx context.Context) BlockCheckReport {
-	rep := BlockCheckReport{
-		TestedAtUnix: time.Now().Unix(),
-		Results:      make([]BlockCheckStrategyResult, 0, 8),
-	}
+type blockCheckTargetSpec struct {
+	host     string
+	addr     string
+	reqPath  string
+	minBytes int
+}
 
-	targetHost := "www.microsoft.com"
-	targetAddr := "www.microsoft.com:443"
-	rep.Target = targetAddr
+var defaultBlockCheckTargets = []blockCheckTargetSpec{
+	{host: "speed.cloudflare.com", addr: "speed.cloudflare.com:443", reqPath: "/__down?bytes=40960", minBytes: 32768},
+	{host: "cdn.jsdelivr.net", addr: "cdn.jsdelivr.net:443", reqPath: "/npm/jquery@3.7.1/dist/jquery.min.js", minBytes: 32768},
+	{host: "www.youtube.com", addr: "www.youtube.com:443", reqPath: "/", minBytes: 32768},
+}
+
+func sanitizeNetKeyPart(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return "unknown"
+	}
+	var b strings.Builder
+	for i := 0; i < len(s) && i < 48; i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
+
+// BlockCheckNetworkKey returns the current normalized network key ("profile:netType:fingerprint").
+func (e *Engine) BlockCheckNetworkKey() string {
+	e.mu.RLock()
+	prof := e.deviceProfile
+	netType := e.networkType
+	fp := e.networkFingerprint
+	e.mu.RUnlock()
+	if prof == "" {
+		prof = "wifi"
+	}
+	if netType == "" {
+		netType = "other"
+	}
+	if fp == "" {
+		fp = netType
+	}
+	return fmt.Sprintf("%s:%s:%s", sanitizeNetKeyPart(prof), sanitizeNetKeyPart(netType), sanitizeNetKeyPart(fp))
+}
+
+func blockCheckCachePath(dataDir string) string {
+	if strings.TrimSpace(dataDir) == "" {
+		return ""
+	}
+	return filepath.Join(dataDir, "blockcheck_cache.json")
+}
+
+func loadBlockCheckCacheMap(path string) map[string]BlockCheckReport {
+	if path == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var m map[string]BlockCheckReport
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil
+	}
+	return m
+}
+
+func saveBlockCheckCache(dataDir, netKey string, rep BlockCheckReport) {
+	path := blockCheckCachePath(dataDir)
+	if path == "" || netKey == "" || !rep.Success {
+		return
+	}
+	m := loadBlockCheckCacheMap(path)
+	if m == nil {
+		m = make(map[string]BlockCheckReport, 4)
+	}
+	if len(m) > 24 {
+		// Evict oldest when cache exceeds 24 networks.
+		var oldestK string
+		var oldestTs int64 = 1<<62 - 1
+		for k, v := range m {
+			if v.TestedAtUnix < oldestTs {
+				oldestTs = v.TestedAtUnix
+				oldestK = k
+			}
+		}
+		if oldestK != "" {
+			delete(m, oldestK)
+		}
+	}
+	rep.FromCache = false
+	m[netKey] = rep
+	if data, err := json.Marshal(m); err == nil {
+		_ = os.WriteFile(path, data, 0o600)
+	}
+}
+
+// ApplyCachedBlockCheckForNetwork restores saved BlockCheck/Wilson winners for the current network key if fresh (<7d).
+func (e *Engine) ApplyCachedBlockCheckForNetwork() (BlockCheckReport, bool) {
+	e.mu.RLock()
+	dataDir := e.cfg.DataDir
+	e.mu.RUnlock()
+	netKey := e.BlockCheckNetworkKey()
+	ovpn.GlobalSoftEtherCircular().SetNetworkProfile(netKey)
+	ovpn.GlobalDPIDirectCircular().SetNetworkProfile(netKey)
+	ovpn.GlobalUDPCircular().SetNetworkProfile(netKey)
+
+	m := loadBlockCheckCacheMap(blockCheckCachePath(dataDir))
+	if len(m) == 0 {
+		e.blockCheckCachedWinner.Store("")
+		return BlockCheckReport{}, false
+	}
+	rep, ok := m[netKey]
+	if !ok || !rep.Success || rep.BestTCPStrategy == "" {
+		e.blockCheckCachedWinner.Store("")
+		return BlockCheckReport{}, false
+	}
+	if rep.TestedAtUnix > 0 && time.Since(time.Unix(rep.TestedAtUnix, 0)) > 7*24*time.Hour {
+		e.blockCheckCachedWinner.Store("")
+		return BlockCheckReport{}, false
+	}
+	ovpn.GlobalSoftEtherCircular().SetNetworkWinner(rep.BestTCPStrategy)
+	if rep.BestTCPStrategy != ovpn.DesyncStratPlain {
+		ovpn.GlobalDPIDirectCircular().SetNetworkWinner(rep.BestTCPStrategy)
+	}
+	if rep.BestUDPStrategy != "" {
+		ovpn.GlobalUDPCircular().SetNetworkWinner(rep.BestUDPStrategy)
+	}
+	e.blockCheckCachedWinner.Store(rep.BestTCPStrategy)
+	rep.FromCache = true
+	return rep, true
+}
+
+func pickReachableBlockCheckTarget(ctx context.Context) blockCheckTargetSpec {
+	for _, c := range defaultBlockCheckTargets {
+		dCtx, cancel := context.WithTimeout(ctx, 1600*time.Millisecond)
+		d := net.Dialer{Timeout: 1500 * time.Millisecond}
+		conn, err := d.DialContext(dCtx, "tcp4", c.addr)
+		cancel()
+		if err == nil {
+			_ = conn.Close()
+			return c
+		}
+	}
+	return defaultBlockCheckTargets[0]
+}
+
+func probeUDPStrategySTUN(ctx context.Context, addr string) (int, error) {
+	dCtx, cancel := context.WithTimeout(ctx, 1300*time.Millisecond)
+	defer cancel()
+	d := net.Dialer{Timeout: 900 * time.Millisecond}
+	conn, err := d.DialContext(dCtx, "udp4", addr)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	pkt := ovpn.BuildFakeSTUNBinding()
+	t0 := time.Now()
+	_ = conn.SetDeadline(time.Now().Add(1200 * time.Millisecond))
+	if _, err := conn.Write(pkt); err != nil {
+		return 0, err
+	}
+	buf := make([]byte, 512)
+	n, err := conn.Read(buf)
+	if err != nil {
+		return 0, err
+	}
+	if n < 20 {
+		return 0, errors.New("short udp stun reply")
+	}
+	return int(time.Since(t0).Milliseconds()), nil
+}
+
+// RunBlockCheck runs BlockCheck 3.0 over the host network against a reachable TLS endpoint,
+// verifying >32 KiB post-handshake transfer (catching TSPU 16 KiB stream stalls) and real UDP delivery.
+func (e *Engine) RunBlockCheck(ctx context.Context) BlockCheckReport {
+	spec := pickReachableBlockCheckTarget(ctx)
+	var ovpnUDPTargets []string
+	e.mu.RLock()
+	nodes := append([]scanner.ProbedNode(nil), e.probedNodes...)
+	e.mu.RUnlock()
+	for _, n := range nodes {
+		if strings.EqualFold(n.Candidate.Proto, "udp") && n.Candidate.EntryIP != "" && n.Candidate.Port > 0 {
+			ovpnUDPTargets = append(ovpnUDPTargets, net.JoinHostPort(n.Candidate.EntryIP, strconv.Itoa(n.Candidate.Port)))
+			if len(ovpnUDPTargets) >= 2 {
+				break
+			}
+		}
+	}
+	return e.RunBlockCheckTarget(ctx, spec.host, spec.addr, spec.reqPath, spec.minBytes, []string{"stun.cloudflare.com:3478", "stun.l.google.com:19302"}, ovpnUDPTargets)
+}
+
+// RunBlockCheckTarget calibrates TCP desync strategies (handshake + >minBytes HTTP payload) and real UDP probes.
+func (e *Engine) RunBlockCheckTarget(ctx context.Context, targetHost, targetAddr, reqPath string, minBytes int, stunAddrs, ovpnUDPAddrs []string) BlockCheckReport {
+	netKey := e.BlockCheckNetworkKey()
+	ovpn.GlobalSoftEtherCircular().SetNetworkProfile(netKey)
+	ovpn.GlobalDPIDirectCircular().SetNetworkProfile(netKey)
+	ovpn.GlobalUDPCircular().SetNetworkProfile(netKey)
+
+	rep := BlockCheckReport{
+		NetworkKey:   netKey,
+		Target:       targetAddr,
+		TestedAtUnix: time.Now().Unix(),
+		Results:      make([]BlockCheckStrategyResult, 0, 10),
+	}
+	if reqPath == "" {
+		reqPath = "/"
+	}
+	if minBytes <= 0 {
+		minBytes = 32768
+	}
 
 	tcpStrats := []string{
 		ovpn.DesyncStratTCPSplitMidSLD,
@@ -387,10 +597,10 @@ func (e *Engine) RunBlockCheck(ctx context.Context) BlockCheckReport {
 		wg.Add(1)
 		go func(strat string) {
 			defer wg.Done()
-			pCtx, cancel := context.WithTimeout(ctx, 3200*time.Millisecond)
+			pCtx, cancel := context.WithTimeout(ctx, 4200*time.Millisecond)
 			defer cancel()
 			t0 := time.Now()
-			d := net.Dialer{Timeout: 2200 * time.Millisecond}
+			d := net.Dialer{Timeout: 2000 * time.Millisecond}
 			raw, err := d.DialContext(pCtx, "tcp4", targetAddr)
 			if err != nil {
 				mu.Lock()
@@ -406,32 +616,136 @@ func (e *Engine) RunBlockCheck(ctx context.Context) BlockCheckReport {
 				InsecureSkipVerify: true,
 				MinVersion:         tls.VersionTLS12,
 			})
-			_ = tlsConn.SetDeadline(time.Now().Add(2500 * time.Millisecond))
+			_ = tlsConn.SetDeadline(time.Now().Add(3600 * time.Millisecond))
 			herr := tlsConn.HandshakeContext(pCtx)
-			lat := int(time.Since(t0).Milliseconds())
 			dc.RestoreFullWindow()
+			if herr != nil {
+				lat := int(time.Since(t0).Milliseconds())
+				_ = tlsConn.Close()
+				ovpn.GlobalSoftEtherCircular().RecordFailure(targetHost, strat, "early_rst")
+				mu.Lock()
+				rep.Results = append(rep.Results, BlockCheckStrategyResult{
+					Strategy: strat, Transport: "tcp", Ok: false, LatencyMs: lat, Detail: herr.Error(),
+				})
+				mu.Unlock()
+				return
+			}
+
+			// Verify full >32 KiB data transfer beyond handshake to detect TSPU 16 KiB stream stalls.
+			req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n", reqPath, targetHost)
+			if _, werr := io.WriteString(tlsConn, req); werr != nil {
+				lat := int(time.Since(t0).Milliseconds())
+				_ = tlsConn.Close()
+				ovpn.GlobalSoftEtherCircular().RecordFailure(targetHost, strat, "early_rst")
+				mu.Lock()
+				rep.Results = append(rep.Results, BlockCheckStrategyResult{
+					Strategy: strat, Transport: "tcp", Ok: false, LatencyMs: lat, Detail: werr.Error(),
+				})
+				mu.Unlock()
+				return
+			}
+
+			buf := make([]byte, 8192)
+			totalRead := 0
+			var readErr error
+			for totalRead < minBytes {
+				n, rerr := tlsConn.Read(buf)
+				if n > 0 {
+					totalRead += n
+				}
+				if rerr != nil {
+					readErr = rerr
+					break
+				}
+			}
+			lat := int(time.Since(t0).Milliseconds())
 			_ = tlsConn.Close()
-			res := BlockCheckStrategyResult{
+
+			ok := totalRead >= minBytes
+			var detail string
+			if ok {
+				ovpn.GlobalSoftEtherCircular().RecordSuccess(targetHost, strat)
+				detail = fmt.Sprintf("OK: %d B за %d мс", totalRead, lat)
+			} else {
+				reason := "16kb_stall"
+				if totalRead < 1024 {
+					reason = "early_rst"
+				}
+				ovpn.GlobalSoftEtherCircular().RecordFailure(targetHost, strat, reason)
+				if readErr != nil && !errors.Is(readErr, io.EOF) {
+					detail = fmt.Sprintf("Срез DPI (%d B < %d B): %v", totalRead, minBytes, readErr)
+				} else {
+					detail = fmt.Sprintf("Короткий ответ/срез DPI (%d B < %d B)", totalRead, minBytes)
+				}
+			}
+
+			mu.Lock()
+			rep.Results = append(rep.Results, BlockCheckStrategyResult{
 				Strategy:  strat,
 				Transport: "tcp",
-				Ok:        herr == nil,
+				Ok:        ok,
 				LatencyMs: lat,
-			}
-			if herr != nil {
-				res.Detail = herr.Error()
-			} else {
-				res.Detail = fmt.Sprintf("TLS OK за %d мс", lat)
-			}
-			mu.Lock()
-			rep.Results = append(rep.Results, res)
+				BytesRead: totalRead,
+				Detail:    detail,
+			})
 			mu.Unlock()
 		}(st)
 	}
 	wg.Wait()
 
+	// Real UDP probes (STUN Binding round-trip + OpenVPN UDP strategy probe if a node is available).
+	stunTested := false
+	for _, sa := range stunAddrs {
+		if rtt, uerr := probeUDPStrategySTUN(ctx, sa); uerr == nil {
+			ovpn.GlobalUDPCircular().RecordSuccess(sa, ovpn.UDPDPIStunPad)
+			rep.Results = append(rep.Results, BlockCheckStrategyResult{
+				Strategy: ovpn.UDPDPIStunPad, Transport: "udp", Ok: true, LatencyMs: rtt,
+				Detail: fmt.Sprintf("STUN ответ (%s) за %d мс", sa, rtt),
+			})
+			stunTested = true
+			break
+		}
+	}
+	if !stunTested && len(stunAddrs) > 0 {
+		rep.Results = append(rep.Results, BlockCheckStrategyResult{
+			Strategy: ovpn.UDPDPIStunPad, Transport: "udp", Ok: false,
+			Detail: "UDP STUN таймаут / блокировка",
+		})
+	}
+	if len(ovpnUDPAddrs) > 0 {
+		for _, strat := range []string{ovpn.UDPDPIDtlsPad, ovpn.UDPDPIQuicBurst} {
+			var ok bool
+			var rtt int
+			var lastErr error
+			for _, ep := range ovpnUDPAddrs {
+				var used string
+				rtt, used, lastErr = ovpn.ProbeUDPOpenVPNAuto(ctx, ep, 1400*time.Millisecond, strat)
+				if lastErr == nil {
+					ok = true
+					_ = used
+					ovpn.GlobalUDPCircular().RecordSuccess(ep, strat)
+					break
+				}
+			}
+			det := fmt.Sprintf("OpenVPN UDP за %d мс", rtt)
+			if !ok {
+				det = "UDP OpenVPN не ответил"
+				if lastErr != nil {
+					det = lastErr.Error()
+				}
+			}
+			rep.Results = append(rep.Results, BlockCheckStrategyResult{
+				Strategy: strat, Transport: "udp", Ok: ok, LatencyMs: rtt, Detail: det,
+			})
+		}
+	}
+
 	sort.SliceStable(rep.Results, func(i, j int) bool {
 		if rep.Results[i].Ok != rep.Results[j].Ok {
 			return rep.Results[i].Ok
+		}
+		if rep.Results[i].Transport != rep.Results[j].Transport {
+			return rep.Results[i].Transport < rep.Results[j].Transport
 		}
 		if rep.Results[i].LatencyMs != rep.Results[j].LatencyMs {
 			return rep.Results[i].LatencyMs < rep.Results[j].LatencyMs
@@ -440,37 +754,45 @@ func (e *Engine) RunBlockCheck(ctx context.Context) BlockCheckReport {
 	})
 
 	for _, r := range rep.Results {
-		if r.Ok && r.Strategy != ovpn.DesyncStratPlain {
+		if r.Transport == "tcp" && r.Ok && r.Strategy != ovpn.DesyncStratPlain {
 			rep.BestTCPStrategy = r.Strategy
 			break
 		}
 	}
 	if rep.BestTCPStrategy == "" {
 		for _, r := range rep.Results {
-			if r.Ok {
+			if r.Transport == "tcp" && r.Ok {
 				rep.BestTCPStrategy = r.Strategy
 				break
 			}
 		}
 	}
+	for _, r := range rep.Results {
+		if r.Transport == "udp" && r.Ok {
+			rep.BestUDPStrategy = r.Strategy
+			break
+		}
+	}
+	if rep.BestUDPStrategy == "" {
+		rep.BestUDPStrategy = ovpn.GlobalUDPCircular().NetworkWinner()
+	}
+
 	if rep.BestTCPStrategy != "" {
 		ovpn.GlobalSoftEtherCircular().SetNetworkWinner(rep.BestTCPStrategy)
 		if rep.BestTCPStrategy != ovpn.DesyncStratPlain {
 			ovpn.GlobalDPIDirectCircular().SetNetworkWinner(rep.BestTCPStrategy)
 		}
+		e.blockCheckCachedWinner.Store(rep.BestTCPStrategy)
+		e.mu.RLock()
+		dataDir := e.cfg.DataDir
+		e.mu.RUnlock()
 		rep.Success = true
+		saveBlockCheckCache(dataDir, netKey, rep)
 	} else {
-		rep.Error = "Ни одна TCP-стратегия не прошла до " + targetAddr
+		rep.Error = "Ни одна TCP-стратегия не передала >" + strconv.Itoa(minBytes/1024) + " КБ с " + targetAddr
 	}
-
-	rep.BestUDPStrategy = ovpn.GlobalUDPCircular().NetworkWinner()
-	if ovpn.IsDesyncUDPBlobsEnabled() {
-		rep.Results = append(rep.Results,
-			BlockCheckStrategyResult{Strategy: ovpn.UDPDPIStunPad, Transport: "udp", Ok: true, Detail: "RFC 5389 STUN Binding + udplen активен"},
-			BlockCheckStrategyResult{Strategy: ovpn.UDPDPIDtlsPad, Transport: "udp", Ok: true, Detail: "DTLS 1.2 ClientHello + udplen активен"},
-			BlockCheckStrategyResult{Strategy: ovpn.UDPDPIQuicBurst, Transport: "udp", Ok: true, Detail: "4x QUIC v1 Initial burst активен"},
-		)
+	if e != nil {
+		e.addLog("INFO", "blockcheck", fmt.Sprintf("BlockCheck 3.0 (%s): TCP=%s UDP=%s (цель %s)", netKey, rep.BestTCPStrategy, rep.BestUDPStrategy, targetAddr))
 	}
-	e.addLog("INFO", "blockcheck", fmt.Sprintf("BlockCheck завершён: TCP=%s UDP=%s (цель %s)", rep.BestTCPStrategy, rep.BestUDPStrategy, targetAddr))
 	return rep
 }
